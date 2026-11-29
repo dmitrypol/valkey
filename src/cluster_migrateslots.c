@@ -523,6 +523,7 @@ bool clusterIsSlotImporting(int slot) {
 }
 
 int validateSlotMigrationCanStartOrReply(client *c) {
+    if (clusterRejectSlotMigrationDuringShardReplication(c)) return C_ERR;
     if (moduleVerifyAllAllowAtomicSlotMigrationOrReply(c) == C_ERR) {
         return C_ERR;
     }
@@ -651,6 +652,8 @@ void clusterCommandSyncSlotsEstablish(client *c) {
         goto cleanup;
     }
 
+    /* Replication and AOF replay bypass the manual migration checks above. */
+    if (is_tracking_only) replicationDisconnectReplicaClusters();
     slotMigrationJob *job = createSlotImportJob(c, source_node, name, slot_ranges);
     fireModuleSlotMigrationEvent(job, VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_STARTED);
     listAddNodeHead(server.cluster->slot_migration_jobs, job);
