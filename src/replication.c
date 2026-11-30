@@ -1471,6 +1471,42 @@ error:
     return C_ERR;
 }
 
+/* A negative hint lets ordinary slot updates skip the replica list. */
+static bool may_serve_replica_clusters = false;
+
+/* A shard primary serving a replica cluster cannot itself receive shard replication. */
+bool replicationServesReplicaClusters(void) {
+    if (!may_serve_replica_clusters) return false;
+    listIter replicas;
+    listNode *node;
+    listRewind(server.replicas, &replicas);
+    while ((node = listNext(&replicas))) {
+        client *replica = listNodeValue(node);
+        if (replica->repl_data->advertised_shard_topology) return true;
+    }
+    may_serve_replica_clusters = false;
+    return false;
+}
+
+/* A topology change invalidates replication streams to replica clusters. Local replicas stay connected. */
+void replicationDisconnectReplicaClusters(void) {
+    if (!may_serve_replica_clusters) return;
+    may_serve_replica_clusters = false;
+    listIter replicas;
+    listNode *node;
+    listRewind(server.replicas, &replicas);
+    while ((node = listNext(&replicas))) {
+        client *replica = listNodeValue(node);
+        if (replica->repl_data->advertised_shard_topology) freeClientAsync(replica);
+    }
+}
+
+/* Only a shard primary in the primary cluster can supply shard replication. */
+static sds primaryClusterTopology(void) {
+    if (!server.cluster_enabled || server.primary_host) return NULL;
+    return clusterShardReplicationTopology();
+}
+
 /* SYNC and PSYNC command implementation. */
 void syncCommand(client *c) {
     /* ignore SYNC if already replica or in monitor mode */
@@ -1481,11 +1517,22 @@ void syncCommand(client *c) {
     /* Wait for any IO pending operation to finish before changing the client state to replica */
     waitForClientIO(c);
 
+    if (c->repl_data->advertised_shard_topology) {
+        sds topology = primaryClusterTopology();
+        int valid = topology && !sdscmp(topology, c->repl_data->advertised_shard_topology);
+        sdsfree(topology);
+        if (!valid) {
+            addReplyError(c, "Primary cluster topology changed before synchronization");
+            return;
+        }
+        may_serve_replica_clusters = true;
+    }
+
     /* Check if this is a failover request to a replica with the same replid and
      * become a primary if so. */
     if (c->argc > 3 && !strcasecmp(objectGetVal(c->argv[0]), "psync") && !strcasecmp(objectGetVal(c->argv[3]), "failover")) {
         serverLog(LL_NOTICE, "Failover request received for replid %s.", (unsigned char *)objectGetVal(c->argv[1]));
-        if (!server.primary_host) {
+        if (!isLocalReplica()) {
             addReplyError(c, "PSYNC FAILOVER can't be sent to a master.");
             return;
         }
@@ -1649,7 +1696,8 @@ void syncCommand(client *c) {
          * compression capability bits are masked out of the superset check so
          * that check concerns only the non-compression capabilities. */
         int trigger_capa = ln ? (replica->repl_data->replica_capa & ~REPLICA_CAPA_COMPRESSION_MASK) : 0;
-        if (ln && ((c->repl_data->replica_capa & trigger_capa) == trigger_capa) &&
+        /* An older snapshot might predate the verified slot layout. */
+        if (!c->repl_data->advertised_shard_topology && ln && ((c->repl_data->replica_capa & trigger_capa) == trigger_capa) &&
             c->repl_data->replica_req == replica->repl_data->replica_req &&
             replSelectFullSyncCompression(c->repl_data->replica_capa) == server.rdb_child_sync_algo) {
             /* Perfect, the server is already registering differences for
@@ -1763,6 +1811,7 @@ void freeClientReplicationData(client *c) {
     }
     if (c->flag.primary) replicationHandlePrimaryDisconnection();
     sdsfree(c->repl_data->replica_addr);
+    sdsfree(c->repl_data->advertised_shard_topology);
     sdsfree(c->repl_data->replica_nodeid);
     zfree(c->repl_data);
     c->repl_data = NULL;
@@ -1989,6 +2038,23 @@ void replconfCommand(client *c) {
                 return;
             }
             c->repl_data->associated_rdb_client_id = (uint64_t)client_id;
+        } else if (!strcasecmp(objectGetVal(c->argv[j]), "shard-topology")) {
+            sds replica_cluster_node_id = objectGetVal(c->argv[j + 1]);
+            if (c->argc != 3 || !server.cluster_enabled ||
+                sdslen(replica_cluster_node_id) != CLUSTER_NAMELEN ||
+                clusterLookupNode(replica_cluster_node_id, sdslen(replica_cluster_node_id))) {
+                addReplyError(c, "Shard replication requires a shard primary in a separate replica cluster");
+                return;
+            }
+            sds topology = primaryClusterTopology();
+            if (!topology) {
+                addReplyError(c, "Primary cluster topology is unavailable");
+                return;
+            }
+            sdsfree(c->repl_data->advertised_shard_topology);
+            c->repl_data->advertised_shard_topology = topology;
+            addReplyStatus(c, topology);
+            return;
         } else if (!strcasecmp(objectGetVal(c->argv[j]), "set-cluster-node-id")) {
             /* REPLCONF SET-CLUSTER-NODE-ID <node-id> */
             if (!server.cluster_enabled) {
@@ -2796,7 +2862,15 @@ int tryReadBulkPayloadMetadata(connection *conn, char *buf, char *eofmark, char 
     return C_OK;
 }
 
-void replicaBeforeLoadPrimaryRDB(connection *conn, int use_diskless_load) {
+static int replicaBeforeLoadPrimaryRDB(connection *conn, int use_diskless_load) {
+    /* The replica cluster topology may have changed while receiving the snapshot. */
+    if (server.receiving_shard_replication &&
+        clusterValidatePrimaryClusterTopology(server.primary_cluster_topology) != C_OK) {
+        serverLog(LL_WARNING, "Refusing to load a shard snapshot after a topology change");
+        cancelReplicationHandshake(1);
+        return C_ERR;
+    }
+
     /* We need to stop any AOF rewriting child before flushing and parsing
      * the RDB; otherwise, we'll create a copy-on-write disaster. */
     if (server.aof_state != AOF_OFF) stopAppendOnly();
@@ -2820,6 +2894,7 @@ void replicaBeforeLoadPrimaryRDB(connection *conn, int use_diskless_load) {
      * rdbLoad() will call the event loop to process events from time to
      * time for non blocking loading. */
     connSetReadHandler(conn, NULL);
+    return C_OK;
 }
 
 /* Helper function to update the full sync duration metric for both single/dual channel replication. */
@@ -2874,6 +2949,7 @@ void replicaAfterLoadPrimaryRDB(connection *conn, rdbSaveInfo *rsi, int disk_bas
          * we are starting a new history. */
         memcpy(server.replid, server.primary->repl_data->replid, sizeof(server.replid));
         server.primary_repl_offset = server.primary->repl_data->reploff;
+        if (server.receiving_shard_replication) server.inherited_primary_cluster_replid = true;
     }
     clearReplicationId2();
 
@@ -3166,7 +3242,7 @@ read_from_socket:
         serverLog(LL_NOTICE, "PRIMARY <-> REPLICA sync: receiving %lld bytes from primary to parser", (long long)server.repl_transfer_size);
     }
 
-    replicaBeforeLoadPrimaryRDB(conn, 1);
+    if (replicaBeforeLoadPrimaryRDB(conn, 1) == C_ERR) return;
     if (replicaLoadPrimaryRDBFromSocket(conn, buf, eofmark, &usemark, &rsi) == C_ERR ||
         replicaCheckFullSyncOffsetFromRdb(&rsi) == C_ERR) {
         serverLog(LL_WARNING, "Failed to load RDB");
@@ -4106,7 +4182,8 @@ int replicaSendPsyncCommand(connection *conn) {
         dualChannelServerLog(LL_NOTICE,
                              "Trying a partial resynchronization using main channel (request %s:%s).",
                              psync_replid, psync_offset);
-    } else if (server.cached_primary) {
+    } else if (server.cached_primary && !server.receiving_shard_replication) {
+        /* A cross-cluster backlog may span ownership changes while disconnected. */
         psync_replid = server.cached_primary->repl_data->replid;
         snprintf(psync_offset, sizeof(psync_offset), "%lld", server.cached_primary->repl_data->reploff + 1);
         serverLog(LL_NOTICE, "Trying a partial resynchronization (request %s:%s).", psync_replid, psync_offset);
@@ -4211,7 +4288,7 @@ int replicaProcessPsyncReply(connection *conn) {
             return PSYNC_CONTINUE;
         }
         /* We sent PSYNC ? -1, so there is no cached primary to continue from. */
-        if (server.cached_primary == NULL) {
+        if (server.cached_primary == NULL || server.receiving_shard_replication) {
             serverLog(LL_WARNING, "Primary replied +CONTINUE to a full resynchronization request, will try later.");
             sdsfree(reply);
             return PSYNC_TRY_LATER;
@@ -4509,7 +4586,7 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
         lens[argc] = strlen(REPLICA_CAPA_INBAND_REPL_STR);
         argc++;
     }
-    if (server.dual_channel_replication) {
+    if (server.dual_channel_replication && !server.receiving_shard_replication) {
         argv[argc] = "capa";
         lens[argc] = strlen("capa");
         argc++;
@@ -4530,7 +4607,8 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
 
     /* Inform the primary of our (replica) node name. */
     if (server.cluster_enabled) {
-        char *argv[] = {"REPLCONF", "SET-CLUSTER-NODE-ID", server.cluster->myself->name};
+        char *option = server.receiving_shard_replication ? "shard-topology" : "SET-CLUSTER-NODE-ID";
+        char *argv[] = {"REPLCONF", option, server.cluster->myself->name};
         size_t lens[] = {strlen(argv[0]), strlen(argv[1]), CLUSTER_NAMELEN};
         err = sendCommandArgv(conn, 3, argv, lens);
         if (err) goto err;
@@ -4619,7 +4697,24 @@ int syncWithPrimaryHandleReceiveVersionReplyState(connection *conn) {
     return C_OK;
 }
 
+/* Pin the primary cluster descriptor to require the same shard primary on later handshakes. */
+static int receivePrimaryClusterTopology(connection *conn) {
+    sds reply = receiveSynchronousResponse(conn);
+    const char *descriptor = reply && reply[0] == '+' ? reply + 1 : NULL;
+    bool valid = descriptor && clusterValidatePrimaryClusterTopology(descriptor) == C_OK;
+    if (valid) {
+        if (server.primary_cluster_topology)
+            valid = !strcmp(descriptor, server.primary_cluster_topology);
+        else
+            server.primary_cluster_topology = sdsnew(descriptor);
+    }
+    sdsfree(reply);
+    if (!valid) serverLog(LL_WARNING, "Rejecting incompatible primary cluster topology");
+    return valid ? C_OK : C_ERR;
+}
+
 int syncWithPrimaryHandleReceiveNodeIDReplyState(connection *conn) {
+    if (server.receiving_shard_replication) return receivePrimaryClusterTopology(conn);
     sds err = receiveSynchronousResponse(conn);
     if (err == NULL) return C_ERR;
     /* Ignore the error if any, we don't care if it failed, it is best effort. */
@@ -4652,6 +4747,47 @@ int syncWithPrimaryHandleSendPsyncState(connection *conn) {
     return C_OK;
 }
 
+/* Clear the pending request. If its client is still waiting, reply with the
+ * supplied error (or OK if NULL) and unblock it. */
+static void finishShardReplicationRequest(const char *error) {
+    client *c = lookupClientByID(server.shard_attach_client_id);
+    server.shard_attach_client_id = 0;
+    if (c && c->flag.blocked && c->bstate->btype == BLOCKED_SHARDREPL) {
+        if (error)
+            addReplyError(c, error);
+        else
+            addReply(c, shared.ok);
+        updateStatsOnUnblock(c, 0, 0, error ? ERROR_COMMAND_FAILED : 0);
+        unblockClient(c, 1);
+    }
+}
+
+/* Restore the replica cluster shard primary without changing its dataset, backlog or local replicas. */
+static void resetPendingShardAttachment(void) {
+    server.receiving_shard_replication = false;
+    sdsfree(server.primary_cluster_topology);
+    server.primary_cluster_topology = NULL;
+    sdsfree(server.primary_host);
+    server.primary_host = NULL;
+    server.repl_state = REPL_STATE_NONE;
+}
+
+/* If attachment is pending, report the handshake failure and clear the pending shard attachment. */
+static void rejectShardReplicationRequest(void) {
+    if (!server.shard_attach_client_id) return;
+    finishShardReplicationRequest("Could not validate the primary cluster topology or establish shard replication");
+    resetPendingShardAttachment();
+}
+
+/* If the requesting client leaves before acceptance, cancel the pending load.
+ * finishShardReplicationRequest clears the ID before a normal unblock. */
+void replicationCancelShardRequest(client *c) {
+    if (c->id != server.shard_attach_client_id) return;
+    server.shard_attach_client_id = 0;
+    cancelReplicationHandshake(0);
+    resetPendingShardAttachment();
+}
+
 void syncWithPrimaryHandleError(connection **conn) {
     connClose(*conn);
     *conn = NULL;
@@ -4662,6 +4798,7 @@ void syncWithPrimaryHandleError(connection **conn) {
     }
     replicationAbortSyncTransfer();
     server.repl_state = REPL_STATE_CONNECT;
+    rejectShardReplicationRequest();
 }
 
 /*
@@ -4866,6 +5003,14 @@ void syncWithPrimary(connection *conn) {
 
     psync_result = replicaProcessPsyncReply(conn);
     if (psync_result == PSYNC_WAIT_REPLY) return; /* Try again later... */
+
+    if (server.receiving_shard_replication) {
+        if (psync_result != PSYNC_FULLRESYNC) {
+            syncWithPrimaryHandleError(&conn);
+            return;
+        }
+        if (server.shard_attach_client_id) finishShardReplicationRequest(NULL);
+    }
 
     /* Check the status of the planned failover. We expect PSYNC_CONTINUE,
      * but there is nothing technically wrong with a full resync which
@@ -5095,6 +5240,10 @@ int cancelReplicationHandshake(int reconnect) {
         return 0;
     }
 
+    if (server.shard_attach_client_id) {
+        rejectShardReplicationRequest();
+        return 1;
+    }
     if (!reconnect) return 1;
 
     /* try to re-connect without waiting for replicationCron, this is needed
@@ -5105,9 +5254,49 @@ int cancelReplicationHandshake(int reconnect) {
     return 1;
 }
 
+/* Start the primary cluster handshake and block the client for its result, or reply on failure.
+ * Replication owns the copy of the primary cluster IP and frees it during cleanup. */
+void replicationAttachToPrimaryCluster(client *c, char *ip, int port) {
+    serverAssert(!server.primary_host && !server.receiving_shard_replication && !server.primary);
+    if (c->flag.deny_blocking || isReplicatedClient(c) || !c->conn) {
+        addReplyError(c, "Shard replication requires a client that can wait for the primary cluster handshake");
+        return;
+    }
+    server.primary_host = sdsnew(ip);
+    server.primary_port = port;
+    server.receiving_shard_replication = true;
+    replicationDiscardCachedPrimary(); /* The two clusters have independent histories. */
+    if (connectWithPrimary() == C_ERR) {
+        resetPendingShardAttachment();
+        addReplyError(c, "Could not connect to the shard primary in the primary cluster");
+        return;
+    }
+    server.shard_attach_client_id = c->id;
+    initClientBlockingState(c);
+    c->bstate->timeout = 0;
+    c->flag.pending_command = 0;
+    blockClient(c, BLOCKED_SHARDREPL);
+}
+
+/* Cancel any waiting request, clear the shard flags and free the saved topology.
+ * The caller handles the primary connection and address. */
+static void clearShardAttachment(void) {
+    if (server.shard_attach_client_id) finishShardReplicationRequest("Shard replication canceled");
+    server.receiving_shard_replication = false;
+    server.inherited_primary_cluster_replid = false;
+    sdsfree(server.primary_cluster_topology);
+    server.primary_cluster_topology = NULL;
+}
+
 /* Set replication to the specified primary address and port. */
 void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disconnect_blocked) {
     int was_primary = server.primary_host == NULL;
+    if (was_primary && server.cluster_enabled) replicationDisconnectReplicaClusters();
+    if (server.receiving_shard_replication) {
+        clearShardAttachment();
+        replicationDiscardCachedPrimary();
+        full_sync_required = 1;
+    }
 
     sdsfree(server.primary_host);
     server.primary_host = NULL;
@@ -5171,9 +5360,17 @@ void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disc
     connectWithPrimary();
 }
 
+/* A shard primary can detach without affecting an ordinary intra-cluster link. */
+void replicationDetachFromPrimaryCluster(void) {
+    if (server.receiving_shard_replication) replicationUnsetPrimary();
+}
+
 /* Cancel replication, setting the instance as a primary itself. */
 void replicationUnsetPrimary(void) {
     if (server.primary_host == NULL) return; /* Nothing to do. */
+    bool was_receiving_shard_replication = server.receiving_shard_replication;
+    bool fork_history = !was_receiving_shard_replication || server.inherited_primary_cluster_replid;
+    if (was_receiving_shard_replication) clearShardAttachment();
 
     /* Fire the primary link modules event. */
     if (server.repl_state == REPL_STATE_CONNECTED)
@@ -5183,7 +5380,19 @@ void replicationUnsetPrimary(void) {
      * replicationHandlePrimaryDisconnection which can attempt to re-connect. */
     sdsfree(server.primary_host);
     server.primary_host = NULL;
-    if (server.primary && server.primary == server.current_client) {
+    if (was_receiving_shard_replication && server.primary) {
+        /* A deferred free must not cache this old client or tear down a new
+         * attachment established by the next command on the same connection. */
+        client *shard_primary = server.primary;
+        waitForClientIO(shard_primary);
+        shard_primary->flag.primary = 0;
+        server.primary = NULL;
+        server.repl_transfer_s = NULL;
+        if (shard_primary == server.current_client)
+            freeClientAsync(shard_primary);
+        else
+            freeClient(shard_primary);
+    } else if (server.primary && server.primary == server.current_client) {
         /* The primary is running this command, so it is still in use until the
          * command returns. Free it then instead of caching it. */
         server.primary->flag.dont_cache_primary = 1;
@@ -5197,12 +5406,13 @@ void replicationUnsetPrimary(void) {
      * (that was inherited from the primary at synchronization time) is
      * used as secondary ID up to the current offset, and a new replication
      * ID is created to continue with a new replication history. */
-    shiftReplicationId();
-    /* Disconnecting all the replicas is required: we need to inform replicas
-     * of the replication ID change (see shiftReplicationId() call). However
-     * the replicas will be able to partially resync with us, so it will be
-     * a very fast reconnection. */
-    disconnectReplicas();
+    if (fork_history) {
+        shiftReplicationId();
+        /* Local replicas learn the new history through a partial resync.
+         * Canceling before a shard snapshot was loaded preserves their
+         * original ID, backlog and live connections. */
+        disconnectReplicas();
+    }
     replFreeStreamReader();
     server.repl_state = REPL_STATE_NONE;
 
@@ -5228,15 +5438,17 @@ void replicationUnsetPrimary(void) {
     server.repl_full_sync_complete_duration_ms = -1;
 
     /* Fire the role change modules event. */
-    moduleFireServerEvent(VALKEYMODULE_EVENT_REPLICATION_ROLE_CHANGED, VALKEYMODULE_EVENT_REPLROLECHANGED_NOW_PRIMARY,
-                          NULL);
+    if (!was_receiving_shard_replication) {
+        moduleFireServerEvent(VALKEYMODULE_EVENT_REPLICATION_ROLE_CHANGED, VALKEYMODULE_EVENT_REPLROLECHANGED_NOW_PRIMARY,
+                              NULL);
+    }
 
     /* Restart the AOF subsystem in case we shut it down during a sync when
      * we were still a replica. */
     if (server.aof_enabled && server.aof_state == AOF_OFF) restartAOFAfterSYNC();
 
     /* Cancel any ongoing atomic slot migrations */
-    clusterCleanSlotImportsOnPromotion();
+    if (!was_receiving_shard_replication) clusterCleanSlotImportsOnPromotion();
 }
 
 /* This function is called when the replica lose the connection with the
@@ -5347,7 +5559,7 @@ void roleCommand(client *c) {
         return;
     }
 
-    if (server.primary_host == NULL) {
+    if (!isLocalReplica()) {
         listIter li;
         listNode *ln;
         void *mbcount;
@@ -5360,6 +5572,7 @@ void roleCommand(client *c) {
         listRewind(server.replicas, &li);
         while ((ln = listNext(&li))) {
             client *replica = ln->value;
+            if (replica->repl_data->advertised_shard_topology) continue;
             char ip[NET_IP_STR_LEN], *replica_addr = replica->repl_data->replica_addr;
 
             if (!replica_addr) {
@@ -5622,6 +5835,8 @@ void refreshGoodReplicasCount(void) {
     listRewind(server.replicas, &li);
     while ((ln = listNext(&li))) {
         client *replica = ln->value;
+        /* Only a local replica can take over for this shard primary. */
+        if (replica->repl_data->advertised_shard_topology) continue;
         time_t lag = server.unixtime - replica->repl_data->repl_ack_time;
 
         if (replica->repl_data->repl_state == REPLICA_STATE_ONLINE && lag <= server.repl_min_replicas_max_lag) good++;
@@ -5691,7 +5906,7 @@ int replicationCountAcksByOffset(long long offset) {
     while ((ln = listNext(&li))) {
         client *replica = ln->value;
 
-        if (replica->repl_data->repl_state != REPLICA_STATE_ONLINE) continue;
+        if (replica->repl_data->advertised_shard_topology || replica->repl_data->repl_state != REPLICA_STATE_ONLINE) continue;
         if (replica->repl_data->repl_ack_off >= offset) count++;
     }
     return count;
@@ -5708,7 +5923,7 @@ int replicationCountAOFAcksByOffset(long long offset) {
     while ((ln = listNext(&li))) {
         client *replica = ln->value;
 
-        if (replica->repl_data->repl_state != REPLICA_STATE_ONLINE) continue;
+        if (replica->repl_data->advertised_shard_topology || replica->repl_data->repl_state != REPLICA_STATE_ONLINE) continue;
         if (replica->repl_data->repl_aof_off >= offset) count++;
     }
     return count;
@@ -5939,7 +6154,7 @@ void handleBioThreadFinishedRDBDownload(void) {
      * gotten here in the first place */
     debugServerAssert(conn);
 
-    replicaBeforeLoadPrimaryRDB(conn, 0);
+    if (replicaBeforeLoadPrimaryRDB(conn, 0) == C_ERR) return;
     if (replicaLoadPrimaryRDBFromDisk(&rsi) == C_ERR || replicaCheckFullSyncOffsetFromRdb(&rsi) == C_ERR) {
         serverLog(LL_WARNING, "Failed to load RDB");
         cancelReplicationHandshake(1);
