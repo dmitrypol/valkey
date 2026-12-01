@@ -374,6 +374,7 @@ static void setMigratingSlotDest(int slot, clusterNode *node) {
         if (de) dictDelete(server.cluster->migrating_slots_to, (void *)(intptr_t)slot);
         return;
     }
+    replicationDisconnectReplicaClusters();
     if (de) {
         dictSetVal(server.cluster->migrating_slots_to, de, node);
     } else {
@@ -392,6 +393,7 @@ static void setImportingSlotSource(int slot, clusterNode *node) {
         if (de) dictDelete(server.cluster->importing_slots_from, (void *)(intptr_t)slot);
         return;
     }
+    replicationDisconnectReplicaClusters();
     if (de) {
         dictSetVal(server.cluster->importing_slots_from, de, node);
     } else {
@@ -776,6 +778,10 @@ int clusterLoadConfig(char *filename) {
             for (j = 1; j < argc; j += 2) {
                 if (strcasecmp(argv[j], "currentEpoch") == 0) {
                     server.cluster->currentEpoch = strtoull(argv[j + 1], NULL, 10);
+                } else if (strcasecmp(argv[j], "writeModeVersion") == 0) {
+                    unsigned long long version;
+                    if (!string2ull(argv[j + 1], sdslen(argv[j + 1]), &version)) goto fmterr;
+                    server.cluster->write_mode_version = version;
                 } else if (strcasecmp(argv[j], "lastVoteEpoch") == 0) {
                     server.cluster->lastVoteEpoch = strtoull(argv[j + 1], NULL, 10);
                 } else {
@@ -1119,9 +1125,10 @@ fmterr:
  * save currentEpoch and lastVoteEpoch. */
 static sds clusterGenNodesConfContent(void) {
     sds content = clusterGenNodesDescription(NULL, CLUSTER_NODE_HANDSHAKE, 0);
-    content = sdscatfmt(content, "vars currentEpoch %U lastVoteEpoch %U\n",
+    content = sdscatfmt(content, "vars currentEpoch %U lastVoteEpoch %U writeModeVersion %U\n",
                         (unsigned long long)server.cluster->currentEpoch,
-                        (unsigned long long)server.cluster->lastVoteEpoch);
+                        (unsigned long long)server.cluster->lastVoteEpoch,
+                        (unsigned long long)server.cluster->write_mode_version);
     return content;
 }
 
@@ -1599,6 +1606,7 @@ void clusterInit(void) {
 
     server.cluster = zmalloc(sizeof(struct clusterState));
     server.cluster->myself = NULL;
+    server.cluster->write_mode_version = 0;
     server.cluster->currentEpoch = 0;
     server.cluster->state = CLUSTER_FAIL;
     server.cluster->fail_reason = CLUSTER_FAIL_NONE;
@@ -1845,6 +1853,8 @@ void clusterReset(int hard) {
         clusterDelNode(node);
     }
     dictReleaseIterator(di);
+
+    server.cluster->write_mode_version = 0;
 
     /* Empty the nodes blacklist. */
     dictEmpty(server.cluster->nodes_black_list, NULL);
@@ -3768,6 +3778,19 @@ static uint32_t writePingExtensions(clusterMsg *hdr, int gossipcount) {
         dictReleaseIterator(di);
     }
 
+    /* Gossip every nonzero write mode version so peers can apply the latest read-only or read-write policy. */
+    if (server.cluster->write_mode_version) {
+        uint32_t write_mode_ext_size = getAlignedPingExtSize(sizeof(uint64_t));
+        if (cursor) {
+            uint64_t version = htonu64(server.cluster->write_mode_version);
+            memcpy(preparePingExt(cursor, CLUSTERMSG_EXT_TYPE_WRITE_MODE, write_mode_ext_size), &version, sizeof(version));
+            // move the cursor
+            cursor = getNextPingExt(cursor);
+        }
+        totlen += write_mode_ext_size;
+        extensions++;
+    }
+
     /* Populate shard_id */
     if (cursor != NULL) {
         clusterMsgPingExtShardId *ext = preparePingExt(cursor, CLUSTERMSG_EXT_TYPE_SHARDID, getShardIdPingExtSize());
@@ -3827,6 +3850,7 @@ int clusterProcessPingExtensions(clusterMsg *hdr, clusterLink *link) {
     int ext_clienttlsport = 0;
     char *ext_shardid = NULL;
     unsigned int ext_replica_priority = 0;
+    uint64_t write_mode_version = 0;
     uint16_t extensions = ntohs(hdr->extensions);
     /* Loop through all the extensions and process them */
     clusterMsgPingExt *ext = getInitialPingExt(hdr, ntohs(hdr->count));
@@ -3884,6 +3908,12 @@ int clusterProcessPingExtensions(clusterMsg *hdr, clusterLink *link) {
             clusterMsgPingExtAvailabilityZone *availability_zone_ext =
                 (clusterMsgPingExtAvailabilityZone *)&(ext->ext[0].availability_zone);
             ext_availability_zone = getLoadableStringExtension(availability_zone_ext->availability_zone);
+        } else if (type == CLUSTERMSG_EXT_TYPE_WRITE_MODE) {
+            /* If the extension has the expected length, decode the peer's write_mode_version for later comparison. */
+            if (getPingExtLength(ext) == getAlignedPingExtSize(sizeof(uint64_t))) {
+                memcpy(&write_mode_version, ext->ext, sizeof(write_mode_version));
+                write_mode_version = ntohu64(write_mode_version);
+            }
         } else if (type == CLUSTERMSG_EXT_TYPE_REPLICA_PRIORITY) {
             clusterMsgPingExtReplicaPriority *priority_ext = (clusterMsgPingExtReplicaPriority *)&(ext->ext[0].replica_priority);
             ext_replica_priority = ntohl(priority_ext->replica_priority);
@@ -3933,6 +3963,13 @@ int clusterProcessPingExtensions(clusterMsg *hdr, clusterLink *link) {
         return 0;
     }
 
+    /* Keep the mode stable while installing the remote snapshot. Peers continue
+     * advertising the latest version in subsequent PING/PONG messages. */
+    if (write_mode_version > server.cluster->write_mode_version &&
+        !(server.receiving_shard_replication && server.loading)) {
+        server.cluster->write_mode_version = write_mode_version;
+        clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_FSYNC_CONFIG);
+    }
     updateShardId(sender, ext_shardid);
     return 1;
 }
@@ -4588,6 +4625,11 @@ int clusterProcessPacket(clusterLink *link) {
             }
         }
 
+        /* Loading the primary cluster snapshot re-enters the event loop. Account for
+         * heartbeats above, but defer ownership changes that could tear down
+         * the loader's connection. A subsequent heartbeat repeats the layout. */
+        if (server.receiving_shard_replication && server.loading) return 1;
+
         /* Check for role switch: replica -> primary or primary -> replica. */
         if (sender) {
             if (sender_claims_to_be_primary) {
@@ -4904,6 +4946,7 @@ int clusterProcessPacket(clusterLink *link) {
                       sender->name, humanNodename(sender));
             return 1;
         }
+        if (server.receiving_shard_replication) return 1;
         /* Manual failover requested from replicas. Initialize the state
          * accordingly. */
         resetManualFailover();
@@ -4922,6 +4965,7 @@ int clusterProcessPacket(clusterLink *link) {
         clusterNode *n; /* The node the update is about. */
         uint64_t reportedConfigEpoch = ntohu64(msg->data.update.nodecfg.configEpoch);
 
+        if (server.receiving_shard_replication && server.loading) return 1;
         if (!sender) return 1; /* We don't know the sender. */
         n = clusterLookupNode(msg->data.update.nodecfg.nodename, CLUSTER_NAMELEN);
         if (!n) return 1;                                    /* We don't know the reported node. */
@@ -7338,6 +7382,8 @@ int clusterNodeCoversSlot(clusterNode *n, int slot) {
  * an error and C_ERR is returned. */
 int clusterAddSlot(clusterNode *n, int slot) {
     if (server.cluster->slots[slot]) return C_ERR;
+    replicationDisconnectReplicaClusters();
+    if (server.receiving_shard_replication) replicationUnsetPrimary();
     clusterNodeSetSlotBit(n, slot);
     server.cluster->slots[slot] = n;
     bitmapClearBit(server.cluster->owner_not_claiming_slot, slot);
@@ -7352,6 +7398,10 @@ int clusterDelSlot(int slot) {
     clusterNode *n = server.cluster->slots[slot];
 
     if (!n) return C_ERR;
+
+    /* A new slot layout invalidates the primary cluster attachment, even when learned via gossip. */
+    replicationDisconnectReplicaClusters();
+    if (server.receiving_shard_replication) replicationUnsetPrimary();
 
     /* Cleanup the channels in primary/replica as part of slot deletion. */
     removeChannelsInSlot(slot);
@@ -8239,6 +8289,8 @@ sds genClusterInfoString(sds info) {
 
     info = sdscatfmt(info,
                      "cluster_state:%s\r\n"
+                     "cluster_write_mode:%s\r\n"
+                     "cluster_write_mode_version:%U\r\n"
                      "cluster_slots_assigned:%i\r\n"
                      "cluster_slots_ok:%i\r\n"
                      "cluster_slots_pfail:%i\r\n"
@@ -8253,7 +8305,10 @@ sds genClusterInfoString(sds info) {
                      "cluster_my_epoch:%U\r\n"
                      "cluster_config_save_status:%s\r\n"
                      "cluster_config_last_save_time:%I\r\n",
-                     statestr[server.cluster->state], slots_assigned, slots_ok, slots_pfail, slots_fail,
+                     statestr[server.cluster->state],
+                     clusterIsReadOnly() ? "readonly" : "readwrite",
+                     (unsigned long long)server.cluster->write_mode_version,
+                     slots_assigned, slots_ok, slots_pfail, slots_fail,
                      nodes_pfail, nodes_fail, voting_nodes_pfail, voting_nodes_fail,
                      (unsigned long long)dictSize(server.cluster->nodes), server.cluster->size,
                      (unsigned long long)server.cluster->currentEpoch, (unsigned long long)my_epoch,
@@ -8717,7 +8772,8 @@ void clusterCommandSetSlot(client *c) {
              * replication, it would also unlikely win the election.
              *
              * And 0x702ff is 7.2.255, we only support new versions in this case. */
-            if (r->repl_data->repl_state == REPLICA_STATE_ONLINE && r->repl_data->replica_version > 0x702ff) {
+            if (!r->repl_data->advertised_shard_topology && r->repl_data->repl_state == REPLICA_STATE_ONLINE &&
+                r->repl_data->replica_version > 0x702ff) {
                 num_eligible_replicas++;
             }
         }
@@ -8836,7 +8892,228 @@ void clusterCommandSetSlot(client *c) {
     addReply(c, shared.ok);
 }
 
+typedef enum {
+    CLUSTER_WRITE_MODE_READWRITE = 0,
+    CLUSTER_WRITE_MODE_READONLY = 1,
+} clusterWriteMode;
+
+/* The last bit of write_mode_version is 1 for read-only and 0 for read-write. */
+bool clusterIsReadOnly(void) {
+    return server.cluster_enabled && (server.cluster->write_mode_version & 1);
+}
+
+/* The primary cluster remains the only writer during shard replication. */
+bool clusterClientWritesBlocked(void) {
+    return server.receiving_shard_replication || clusterIsReadOnly();
+}
+
+/* cluster_size omits empty primaries. Require one slot-owning primary per shard. */
+static bool clusterShardsHaveSlotOwners(void) {
+    dictIterator shards;
+    dictInitIterator(&shards, server.cluster->shards);
+    dictEntry *shard;
+    while ((shard = dictNext(&shards))) {
+        int primaries = 0;
+        listIter nodes;
+        listNode *member;
+        listRewind(dictGetVal(shard), &nodes);
+        while ((member = listNext(&nodes))) {
+            clusterNode *node = listNodeValue(member);
+            if (!nodeIsPrimary(node)) continue;
+            if (!node->numslots) return false;
+            primaries++;
+        }
+        if (primaries != 1) return false;
+    }
+    return true;
+}
+
+/* Independent clusters have different node and shard IDs. Number owners in order
+ * of their first slot, so the same partition always has the same labels. The
+ * handshake additionally marks the paired primary's slots and rejects stray keys. */
+static bool encodeShardSlotOwners(uint16_t *slots, bool handshake) {
+    dict *owners = dictCreate(&clusterSlotDictType);
+    bool stable = true;
+    bool migrating = !handshake && (clusterIsAnySlotImporting() || clusterIsAnySlotExporting());
+    for (int slot = 0; slot < CLUSTER_SLOTS; slot++) {
+        clusterNode *owner = server.cluster->slots[slot];
+        if (isSlotUnclaimed(slot) || !nodeIsPrimary(owner) || !nodeHasAddr(owner) || !nodeInNormalState(owner) ||
+            (handshake && owner != myself && countKeysInSlot(slot)) ||
+            (!handshake && (getImportingSlotSource(slot) || getMigratingSlotDest(slot))) ||
+            (migrating && (clusterIsSlotImporting(slot) || clusterIsSlotExporting(slot)))) {
+            stable = false;
+            if (handshake) break;
+            slots[slot] = 0;
+            continue;
+        }
+        dictEntry *existing;
+        dictEntry *entry = dictAddRaw(owners, owner, &existing);
+        if (entry) dictSetUnsignedIntegerVal(entry, dictSize(owners));
+        int label = dictGetUnsignedIntegerVal(entry ? entry : existing);
+        slots[slot] = htons(label | (handshake && owner == myself ? 0x8000 : 0));
+    }
+    dictRelease(owners);
+    return stable;
+}
+
+/* Wire representation for the diagnostic. Zero marks an unstable or unassigned slot. */
+void clusterGetSlotTopology(clusterSlotTopology *topology) {
+    topology->shards = htonl(dictSize(server.cluster->shards));
+    encodeShardSlotOwners(topology->owners, false);
+}
+
+/* SETSLOT can reach local replicas before the shard primary applies the ownership change. */
+static bool clusterHasPendingSetSlot(list *clients) {
+    for (listNode *node = listFirst(clients); node; node = listNextNode(node)) {
+        client *request = listNodeValue(node);
+        if (request->flag.pending_command && request->cmd && request->cmd->proc == clusterCommand &&
+            !strcasecmp(request->cmd->declared_name, "setslot"))
+            return true;
+    }
+    return false;
+}
+
+/* Return an owned handshake descriptor (node ID, layout digest, database count),
+ * or NULL when the local topology cannot supply a stable snapshot. */
+sds clusterShardReplicationTopology(void) {
+    if (!server.cluster_enabled || server.import_mode || server.cluster->state != CLUSTER_OK ||
+        !nodeIsPrimary(myself) || !myself->numslots || server.cluster->mf_end ||
+        dictSize(server.cluster->migrating_slots_to) ||
+        dictSize(server.cluster->importing_slots_from) ||
+        clusterIsAnySlotImporting() || clusterIsAnySlotExporting() ||
+        clusterHasPendingSetSlot(server.clients_waiting_acks) ||
+        clusterHasPendingSetSlot(server.unblocked_clients) || !clusterShardsHaveSlotOwners())
+        return NULL;
+
+    struct {
+        uint16_t slots[CLUSTER_SLOTS];
+        unsigned char module_types[20];
+    } *layout = zcalloc(sizeof(*layout));
+    sds descriptor = NULL;
+    if (encodeShardSlotOwners(layout->slots, true)) {
+        char digest[41];
+        moduleTypeEncodingDigest(layout->module_types);
+        sha1hex(digest, (char *)layout, sizeof(*layout));
+        descriptor = sdscatprintf(sdsempty(), "%.*s:%s:%d", CLUSTER_NAMELEN,
+                                  myself->name, digest, server.dbnum);
+    }
+    zfree(layout);
+    return descriptor;
+}
+
+/* Require a foreign node ID and an exact match for the remaining descriptor fields. */
+int clusterValidatePrimaryClusterTopology(const char *descriptor) {
+    if (!server.cluster_enabled ||
+        strlen(descriptor) <= CLUSTER_NAMELEN || descriptor[CLUSTER_NAMELEN] != ':' ||
+        verifyClusterNodeId(descriptor, CLUSTER_NAMELEN) != C_OK ||
+        clusterLookupNode(descriptor, CLUSTER_NAMELEN))
+        return C_ERR;
+    sds local = clusterShardReplicationTopology();
+    size_t prefix_len = CLUSTER_NAMELEN + 1;
+    bool compatible = local && !strcmp(local + prefix_len, descriptor + prefix_len);
+    sdsfree(local);
+    return compatible ? C_OK : C_ERR;
+}
+
+/* The port-only form connects to a source on the same host. */
+int clusterParsePrimaryEndpoint(client *c, int argc, char **ip, long long *port) {
+    *ip = "127.0.0.1";
+    if (argc == 4) {
+        sds addr_arg = objectGetVal(c->argv[2]);
+        struct in6_addr addr;
+        if (strlen(addr_arg) != sdslen(addr_arg) ||
+            (inet_pton(AF_INET, addr_arg, &addr) != 1 && inet_pton(AF_INET6, addr_arg, &addr) != 1)) {
+            addReplyError(c, "Invalid primary cluster IP address");
+            return C_ERR;
+        }
+        *ip = addr_arg;
+    } else if (argc != 3) {
+        addReplyErrorArity(c);
+        return C_ERR;
+    }
+
+    if (getLongLongFromObjectOrReply(c, c->argv[argc - 1], port, "Invalid primary cluster port") != C_OK)
+        return C_ERR;
+    if (*port <= 0 || *port > 65535) {
+        addReplyError(c, "Primary cluster port is out of range");
+        return C_ERR;
+    }
+    return C_OK;
+}
+
+/* Return NULL if this shard primary can receive shard replication in the replica cluster,
+ * or a static error string. */
+static const char *replicaClusterAttachError(void) {
+    if (!nodeIsPrimary(myself) || !myself->numslots)
+        return "SHARDREPLICATE requires a shard primary that owns slots";
+    if (!clusterIsReadOnly())
+        return "Run CLUSTER SETWRITEMODE READONLY and wait for it to reach this shard primary "
+               "before attaching";
+    if (server.primary_host || server.receiving_shard_replication)
+        return "This shard primary already has an incoming replication link";
+    if (replicationServesReplicaClusters())
+        return "This shard primary already serves a replica cluster";
+    sds local = clusterShardReplicationTopology();
+    if (!local)
+        return "SHARDREPLICATE requires a healthy cluster with stable slot ownership";
+    sdsfree(local);
+    return NULL;
+}
+
+/* NO ONE replies after local detachment. Attach waits for the primary cluster handshake. */
+static void clusterCommandShardReplicate(client *c) {
+    if (c->argc == 4 && !strcasecmp(objectGetVal(c->argv[2]), "no") &&
+        sdslen(objectGetVal(c->argv[2])) == 2 && !strcasecmp(objectGetVal(c->argv[3]), "one") &&
+        sdslen(objectGetVal(c->argv[3])) == 3) {
+        if (!nodeIsPrimary(myself)) {
+            addReplyError(c, "SHARDREPLICATE NO ONE requires a shard primary");
+            return;
+        }
+        replicationDetachFromPrimaryCluster();
+        addReply(c, shared.ok);
+        return;
+    }
+    long long port;
+    char *ip;
+    if (clusterParsePrimaryEndpoint(c, c->argc, &ip, &port) != C_OK) return;
+    const char *error = replicaClusterAttachError();
+    if (error) {
+        addReplyError(c, error);
+        return;
+    }
+    replicationAttachToPrimaryCluster(c, ip, port);
+}
+
+/* Both endpoints must keep their slot layout until the replica clusters detach. */
+bool clusterRejectSlotMigrationDuringShardReplication(client *c) {
+    if (!server.receiving_shard_replication && !replicationServesReplicaClusters()) return false;
+    addReplyError(c, "Detach cross-cluster replication with CLUSTER SHARDREPLICATE NO ONE "
+                     "on the shard primary in each replica cluster before changing slot ownership or migration state");
+    return true;
+}
+
+/* Membership and role changes conflict with either end of a live link.
+ * SHARDREPLICATE must reach its handler so NO ONE can detach the shard. */
+static bool conflictsWithShardReplication(const char *subcommand) {
+    static const char *const commands[] = {"meet", "forget", "replicate", "reset"};
+    for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); i++) {
+        if (!strcasecmp(subcommand, commands[i]))
+            return server.receiving_shard_replication || replicationServesReplicaClusters();
+    }
+    return false;
+}
+
 int clusterCommandSpecial(client *c) {
+    char *subcommand = objectGetVal(c->argv[1]);
+    if (conflictsWithShardReplication(subcommand)) {
+        addReplyError(c, "Detach cross-cluster replication with CLUSTER SHARDREPLICATE NO ONE "
+                         "on the shard primary in each replica cluster before changing topology");
+        return 1;
+    }
+    if (!strcasecmp(subcommand, "shardreplicate")) {
+        clusterCommandShardReplicate(c);
+        return 1;
+    }
     if (!strcasecmp(objectGetVal(c->argv[1]), "meet") && (c->argc == 4 || c->argc == 5)) {
         /* CLUSTER MEET <ip> <port> [cport] */
         long long port, cport;
@@ -8876,6 +9153,7 @@ int clusterCommandSpecial(client *c) {
         }
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "flushslots") && c->argc == 2) {
         /* CLUSTER FLUSHSLOTS */
+        if (clusterRejectSlotMigrationDuringShardReplication(c)) return 1;
         if (nodeIsReplica(myself)) {
             addReplyError(c, "Please use FLUSHSLOTS only with primaries.");
             return 1;
@@ -8890,6 +9168,7 @@ int clusterCommandSpecial(client *c) {
     } else if ((!strcasecmp(objectGetVal(c->argv[1]), "addslots") || !strcasecmp(objectGetVal(c->argv[1]), "delslots")) && c->argc >= 3) {
         /* CLUSTER ADDSLOTS <slot> [slot] ... */
         /* CLUSTER DELSLOTS <slot> [slot] ... */
+        if (clusterRejectSlotMigrationDuringShardReplication(c)) return 1;
         if (nodeIsReplica(myself)) {
             addReplyError(c, "Please use ADDSLOTS/DELSLOTS only with primaries.");
             return 1;
@@ -8926,6 +9205,7 @@ int clusterCommandSpecial(client *c) {
         }
         /* CLUSTER ADDSLOTSRANGE <start slot> <end slot> [<start slot> <end slot> ...] */
         /* CLUSTER DELSLOTSRANGE <start slot> <end slot> [<start slot> <end slot> ...] */
+        if (clusterRejectSlotMigrationDuringShardReplication(c)) return 1;
         if (nodeIsReplica(myself)) {
             addReplyError(c, "Please use ADDSLOTSRANGE/DELSLOTSRANGE only with primaries.");
             return 1;
@@ -8966,7 +9246,33 @@ int clusterCommandSpecial(client *c) {
         /* SETSLOT 10 IMPORTING <node ID> */
         /* SETSLOT 10 STABLE */
         /* SETSLOT 10 NODE <node ID> */
+        if (clusterRejectSlotMigrationDuringShardReplication(c)) return 1;
         clusterCommandSetSlot(c);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "setwritemode") && c->argc == 3) {
+        sds mode_arg = objectGetVal(c->argv[2]);
+        clusterWriteMode mode;
+        if (sdslen(mode_arg) == strlen("readonly") && !strcasecmp(mode_arg, "readonly")) {
+            mode = CLUSTER_WRITE_MODE_READONLY;
+        } else if (sdslen(mode_arg) == strlen("readwrite") && !strcasecmp(mode_arg, "readwrite")) {
+            mode = CLUSTER_WRITE_MODE_READWRITE;
+        } else {
+            addReplyErrorObject(c, shared.syntaxerr);
+            return 1;
+        }
+
+        /* Shift out the mode bit to recover the current epoch. */
+        uint64_t write_mode_epoch = server.cluster->write_mode_version >> 1;
+        /* The upper 63 bits hold the epoch. At their maximum, another update would overflow.
+         * if we make this change every second we will exceed this in 292 billion years */
+        if (write_mode_epoch == (UINT64_MAX >> 1)) {
+            addReplyError(c, "Cannot advance cluster write-mode epoch: 63-bit maximum reached");
+            return 1;
+        }
+        /* Advance the epoch even if the mode is unchanged, then pack the requested mode into bit 0. */
+        server.cluster->write_mode_version = ((write_mode_epoch + 1) << 1) | mode;
+        /* At equal epochs, peers prefer READONLY because its packed version is larger. */
+        clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG | CLUSTER_TODO_FSYNC_CONFIG | CLUSTER_TODO_BROADCAST_ALL);
+        addReply(c, shared.ok);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "bumpepoch") && c->argc == 2) {
         /* CLUSTER BUMPEPOCH */
         int retval = clusterBumpConfigEpochWithoutConsensus();
@@ -9253,6 +9559,15 @@ const char **clusterCommandExtendedHelp(void) {
         "    Assign slots to current node.",
         "ADDSLOTSRANGE <start slot> <end slot> [<start slot> <end slot> ...]",
         "    Assign slots which are between <start-slot> and <end-slot> to current node.",
+        "SLOTTOPOLOGY [<ip>] <port> [AUTH <password> | AUTH2 <username> <password>]",
+        "    Compare shard counts and slot owners with another cluster.",
+        "SHARDREPLICATE [<ip>] <port> | NO ONE",
+        "    Follow the matching shard primary in the primary cluster, replacing this shard's data with its snapshot.",
+        "    First set the replica cluster to READONLY. Both clusters must have matching slot layouts,",
+        "    database counts, and module data type encodings.",
+        "    NO ONE detaches this shard primary and retains its data, local replicas, and cluster write mode.",
+        "SETWRITEMODE READONLY|READWRITE",
+        "    Set the cluster write mode on this node and propagate it asynchronously to peers.",
         "BUMPEPOCH",
         "    Advance the cluster config epoch.",
         "COUNT-FAILURE-REPORTS <node-id>",

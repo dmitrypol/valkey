@@ -5,6 +5,8 @@ This project was forked from the open source Redis project right before the tran
 
 This README is just a fast *quick start* document. More details can be found under [valkey.io](https://valkey.io/)
 
+For replication between independent clusters, see [Replicating a Valkey cluster](docs/cross-cluster-replication.md).
+
 # What is Valkey?
 
 Valkey is a high-performance data structure server that primarily serves key/value workloads.

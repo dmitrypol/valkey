@@ -363,6 +363,8 @@ typedef enum blocking_type {
     BLOCKED_POSTPONE, /* Blocked by processCommand, re-try processing later. */
     BLOCKED_SHUTDOWN, /* SHUTDOWN. */
     BLOCKED_INUSE,    /* Key in use by background thread. */
+    BLOCKED_SLOT_TOPOLOGY, /* Comparing remote slot ownership. */
+    BLOCKED_SHARDREPL, /* Waiting for the primary cluster handshake. */
     BLOCKED_NUM,      /* Number of blocked states. */
     BLOCKED_END       /* End of enumeration */
 } blocking_type;
@@ -1048,6 +1050,7 @@ typedef struct blockingState {
     int unblock_on_nokey; /* Whether to unblock the client when at least one of the keys
                              is deleted or does not exist anymore */
     union {
+        struct slotTopologyRequest *slot_topology_request;
         listNode *client_waiting_acks_list_node; /* list node in server.clients_waiting_acks list. */
         listNode *postponed_list_node;           /* list node in server.postponed_clients */
         listNode *generic_blocked_list_node;     /* generic placeholder for blocked clients utility lists.
@@ -1366,6 +1369,7 @@ typedef struct ClientReplicationData {
                                            see the definition of replBufBlock. */
     size_t ref_block_pos;                /* Access position of referenced buffer block,
                                            i.e. the next offset to send. */
+    sds advertised_shard_topology;       /* Local topology advertised to this replica cluster connection. */
     sds replica_nodeid;                  /* Node id in cluster mode. */
 
     replicaCompressionState *repl_compression; /* Primary-side compression state for this link, or NULL for plaintext. */
@@ -1605,7 +1609,7 @@ struct sentinelConfig {
 struct sharedObjectsStruct {
     robj *ok, *err, *emptybulk, *czero, *cone, *pong, *space, *queued, *null[4], *nullarray[4], *emptymap[4],
         *emptyset[4], *emptyarray, *wrongtypeerr, *nokeyerr, *syntaxerr, *sameobjecterr, *outofrangeerr, *noscripterr,
-        *loadingerr, *slowevalerr, *slowscripterr, *slowmoduleerr, *bgsaveerr, *primarydownerr, *roreplicaerr,
+        *loadingerr, *slowevalerr, *slowscripterr, *slowmoduleerr, *bgsaveerr, *primarydownerr, *roreplicaerr, *roclustererr,
         *loadingerr_variants[2], *slowevalerr_variants[2], *slowscripterr_variants[2], *slowmoduleerr_variants[2],
         *bgsaveerr_variants[2],
         *execaborterr, *noautherr, *noreplicaserr, *busykeyerr, *oomerr, *plus, *messagebulk, *pmessagebulk,
@@ -2312,6 +2316,10 @@ struct valkeyServer {
     /* Replication (replica) */
     char *primary_user;     /* AUTH with this user and primary_auth with primary */
     sds primary_auth;       /* AUTH with this password with primary */
+    bool receiving_shard_replication;     /* Shard primary attaching to or following the primary cluster. */
+    bool inherited_primary_cluster_replid; /* Full shard sync installed the primary cluster's replication history. */
+    uint64_t shard_attach_client_id;       /* Client waiting for the shard replication handshake. */
+    sds primary_cluster_topology;          /* Verified shard primary ID and slot layout in the primary cluster. */
     char *primary_host;     /* Hostname of primary */
     int primary_port;       /* Port of primary */
     int repl_timeout;       /* Timeout after N seconds of primary idle */
@@ -3470,6 +3478,11 @@ void replicationStartPendingFork(void);
 void replicationHandlePrimaryDisconnection(void);
 void replicationCachePrimary(client *c);
 void resizeReplicationBacklog(void);
+bool replicationServesReplicaClusters(void);
+void replicationDisconnectReplicaClusters(void);
+void replicationAttachToPrimaryCluster(client *c, char *ip, int port);
+void replicationDetachFromPrimaryCluster(void);
+void replicationCancelShardRequest(client *c);
 void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disconnect_blocked);
 void replicationUnsetPrimary(void);
 void refreshGoodReplicasCount(void);
@@ -4456,6 +4469,7 @@ void sunsubscribeCommand(client *c);
 void watchCommand(client *c);
 void unwatchCommand(client *c);
 void clusterCommand(client *c);
+void clusterSlotTopologyCommand(client *c);
 void clusterKeySlotCommand(client *c);
 void clusterSlotStatsCommand(client *c);
 void clusterscanCommand(client *c);
@@ -4650,6 +4664,8 @@ void debugPauseProcess(void);
 
 void serverInitThreadAttribute(pthread_attr_t *attr);
 int iAmPrimary(void);
+bool isLocalReplica(void);
+bool isExpirationPrimary(void);
 
 #define STRINGIFY_(x) #x
 #define STRINGIFY(x) STRINGIFY_(x)

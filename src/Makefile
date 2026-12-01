@@ -536,6 +536,7 @@ ENGINE_SERVER_OBJ = \
     cluster_legacy.o \
     cluster_migrateslots.o \
     cluster_slot_stats.o \
+    cluster_slot_topology.o \
     commandlog.o \
     commands.o \
     compression.o \
