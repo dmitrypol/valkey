@@ -498,3 +498,41 @@ proc wait_for_slot_state {srv_idx pattern} {
         fail "incorrect slot state on R $srv_idx: expected $pattern; got [get_open_slots $srv_idx]"
     }
 }
+
+# Form a cluster from just the listed nodes. Each shard primary owns its given slot
+# range, and the optional local replica follows the first shard primary.
+proc setup_slot_range_cluster {ranges {local_replica {}}} {
+    set first [lindex $ranges 0 0]
+    set nodes {}
+    foreach range $ranges {
+        lassign $range id start end
+        lappend nodes $id
+        R $id cluster addslotsrange $start $end
+    }
+    if {$local_replica ne {}} {lappend nodes $local_replica}
+    foreach id $nodes {
+        R $id cluster set-config-epoch [expr {$id + 1}]
+        if {$id != $first} {
+            R $first cluster meet [srv -$id host] [srv -$id port]
+        }
+    }
+    if {$local_replica ne {}} {
+        set shard_primary [R $first cluster myid]
+        wait_for_condition 100 50 {
+            [cluster_get_node_by_id $local_replica $shard_primary] ne {}
+        } else {
+            fail "Local replica did not discover its shard primary"
+        }
+        R $local_replica cluster replicate $shard_primary
+        wait_for_sync [Rn $local_replica]
+        R $local_replica readonly
+    }
+    foreach id $nodes {
+        wait_for_condition 100 50 {
+            [CI $id cluster_state] eq "ok" &&
+            [CI $id cluster_size] == [llength $ranges]
+        } else {
+            fail "Cluster did not converge on node $id"
+        }
+    }
+}

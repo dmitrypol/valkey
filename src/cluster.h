@@ -83,6 +83,19 @@ sds genClusterInfoString(sds info);
 int handleDebugClusterCommand(client *c);
 const char **clusterDebugCommandExtendedHelp(void);
 /* handle implementation specific cluster commands. Return 1 if handled, 0 otherwise. */
+bool clusterIsReadOnly(void);
+bool clusterClientWritesBlocked(void);
+bool clusterRejectSlotMigrationDuringShardReplication(client *c);
+typedef struct clusterSlotTopology {
+    uint32_t shards;
+    uint16_t owners[CLUSTER_SLOTS];
+} clusterSlotTopology;
+void clusterGetSlotTopology(clusterSlotTopology *topology);
+void clusterReplySlotTopology(client *c);
+int clusterParsePrimaryEndpoint(client *c, int argc, char **ip, long long *port);
+void clusterCancelSlotTopology(client *c);
+sds clusterShardReplicationTopology(void);
+int clusterValidatePrimaryClusterTopology(const char *descriptor);
 int clusterCommandSpecial(client *c);
 const char **clusterCommandExtendedHelp(void);
 

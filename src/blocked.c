@@ -69,6 +69,7 @@
 #include "latency.h"
 #include "monotonic.h"
 #include "cluster_slot_stats.h"
+#include "cluster.h"
 #include "module.h"
 
 /* forward declarations */
@@ -250,6 +251,12 @@ void unblockClient(client *c, int queue_for_reprocessing) {
     case BLOCKED_SHUTDOWN:
         /* No special cleanup. */
         break;
+    case BLOCKED_SLOT_TOPOLOGY:
+        clusterCancelSlotTopology(c);
+        break;
+    case BLOCKED_SHARDREPL:
+        replicationCancelShardRequest(c);
+        break;
     case BLOCKED_INUSE:
         unlinkBlockInUseClient(c);
         break;
@@ -290,7 +297,7 @@ int blockedClientMayTimeout(client *c) {
     if (c->bstate->btype == BLOCKED_LIST ||
         c->bstate->btype == BLOCKED_ZSET ||
         c->bstate->btype == BLOCKED_STREAM ||
-        c->bstate->btype == BLOCKED_WAIT) {
+        c->bstate->btype == BLOCKED_WAIT || c->bstate->btype == BLOCKED_SLOT_TOPOLOGY) {
         return 1;
     }
     return 0;
@@ -303,6 +310,9 @@ void replyToBlockedClientTimedOut(client *c) {
     if (c->bstate->btype == BLOCKED_LIST || c->bstate->btype == BLOCKED_ZSET || c->bstate->btype == BLOCKED_STREAM) {
         addReplyNullArray(c);
         updateStatsOnUnblock(c, 0, 0, 0);
+    } else if (c->bstate->btype == BLOCKED_SLOT_TOPOLOGY) {
+        addReplyError(c, "Timed out waiting for the remote slot topology");
+        updateStatsOnUnblock(c, 0, 0, ERROR_COMMAND_FAILED);
     } else if (c->bstate->btype == BLOCKED_WAIT) {
         if (c->cmd->proc == waitCommand) {
             addReplyLongLong(c, replicationCountAcksByOffset(c->bstate->reploffset));

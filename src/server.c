@@ -241,7 +241,7 @@ void serverLogRaw(int level, const char *msg) {
         } else if (pid != server.pid) {
             role_index = 1; /* RDB / AOF writing child. */
         } else {
-            role_index = (server.primary_host ? 2 : 3); /* Replica or Primary. */
+            role_index = (isLocalReplica() ? 2 : 3); /* Replica or Primary. */
         }
         switch (server.log_format) {
         case LOG_FORMAT_LOGFMT:
@@ -1368,7 +1368,7 @@ void databasesCron(void) {
     /* Expire keys by random sampling. Not required for replicas
      * as primary will synthesize DELs for us. */
     if (server.active_expire_enabled) {
-        if (!iAmPrimary()) {
+        if (!isExpirationPrimary()) {
             expireReplicaKeys();
         } else {
             if (!server.import_mode) {
@@ -2013,7 +2013,7 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
     /* Run a fast expire cycle (the called function will return
      * ASAP if a fast cycle is not needed). */
     ustime_t expire_cycle_time = 0;
-    if (server.active_expire_enabled && !server.import_mode && iAmPrimary()) {
+    if (server.active_expire_enabled && !server.import_mode && isExpirationPrimary()) {
         expire_cycle_time = activeExpireCycle(ACTIVE_EXPIRE_CYCLE_FAST);
     }
 
@@ -2285,6 +2285,7 @@ void createSharedObjects(void) {
     createSharedObjectsForCompat(1);
     updateSharedObjectsWithCompat();
     shared.primarydownerr = createSharedString("-MASTERDOWN Link with MASTER is down and replica-serve-stale-data is set to 'no'.\r\n");
+    shared.roclustererr = createSharedString("-READONLY The cluster is in read-only mode.\r\n");
     shared.roreplicaerr = createSharedString("-READONLY You can't write against a read only replica.\r\n");
     shared.noautherr = createSharedString("-NOAUTH Authentication required.\r\n");
     shared.oomerr = createSharedString("-OOM command not allowed when used memory > 'maxmemory'.\r\n");
@@ -2646,7 +2647,7 @@ int restartServer(client *c, int flags, mstime_t delay) {
  * depending on current role.
  */
 int setOOMScoreAdj(int process_class) {
-    if (process_class == -1) process_class = (server.primary_host ? CONFIG_OOM_REPLICA : CONFIG_OOM_PRIMARY);
+    if (process_class == -1) process_class = (isLocalReplica() ? CONFIG_OOM_REPLICA : CONFIG_OOM_PRIMARY);
 
     serverAssert(process_class >= 0 && process_class < CONFIG_OOM_COUNT);
 
@@ -4681,6 +4682,19 @@ void unprepareCommand(client *c) {
     c->slot = -1;
 }
 
+/* Topology commands from the primary cluster carry foreign node IDs. FLUSHSLOT
+ * is a data operation whose slot must be checked explicitly: it has no key spec. */
+static bool shardStreamAcceptsCommand(client *c) {
+    if (!c->cmd || c->read_flags & (READ_FLAGS_CROSSSLOT | READ_FLAGS_BAD_ARITY)) return false;
+    if (c->cmd->proc == clusterCommand) {
+        long long slot;
+        return !strcasecmp(c->cmd->declared_name, "flushslot") && (c->argc == 3 || c->argc == 4) &&
+               getLongLongFromObject(c->argv[2], &slot) == C_OK && slot >= 0 && slot < CLUSTER_SLOTS &&
+               getNodeBySlot(slot) == getMyClusterNode();
+    }
+    return c->slot < 0 || getNodeBySlot(c->slot) == getMyClusterNode();
+}
+
 /* If this function gets called we already read a whole
  * command, arguments are in the client argv/argc fields.
  * processCommand() execute the command or prepare the
@@ -4737,6 +4751,13 @@ int processCommand(client *c) {
             serverAssert(c->read_flags & READ_FLAGS_COMMAND_NOT_FOUND);
         }
         c->cmd = c->lastcmd = c->realcmd = cmd;
+
+        if (c->flag.primary && server.receiving_shard_replication && !shardStreamAcceptsCommand(c)) {
+            serverLog(LL_WARNING, "Stopping shard replication on an incompatible command from the primary cluster");
+            c->flag.dont_cache_primary = 1;
+            freeClientAsync(c);
+            return C_ERR;
+        }
 
         if (authRequired(c)) {
             /* AUTH and HELLO and no auth commands are valid even in
@@ -4921,6 +4942,12 @@ int processCommand(client *c) {
         return C_ERR;
     }
 
+    /* Block client writes in read-only mode while allowing replication and AOF replay. */
+    if (is_write_command && !obey_client && clusterClientWritesBlocked()) {
+        rejectCommand(c, shared.roclustererr, 1);
+        return C_OK;
+    }
+
     /* Handle the maxmemory directive.
      *
      * Note that we do not want to reclaim memory if we are here re-entering
@@ -5020,7 +5047,7 @@ int processCommand(client *c) {
     /* Only allow commands with flag "t", such as INFO, REPLICAOF and so on,
      * when replica-serve-stale-data is no and we are a replica with a broken
      * link with primary. */
-    if (server.primary_host && server.repl_state != REPL_STATE_CONNECTED && server.repl_serve_stale_data == 0 &&
+    if (isLocalReplica() && server.repl_state != REPL_STATE_CONNECTED && server.repl_serve_stale_data == 0 &&
         is_denystale_command) {
         rejectCommand(c, shared.primarydownerr, 1);
         return C_OK;
@@ -6996,8 +7023,16 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
         info = sdscatprintf(info,
                             "# Replication\r\n"
                             "role:%s\r\n",
-                            server.primary_host == NULL ? "master" : "slave");
-        if (server.primary_host) {
+                            isLocalReplica() ? "slave" : "master");
+        if (server.receiving_shard_replication) {
+            /* shard_source_* identifies the shard primary in the primary cluster. */
+            info = sdscatprintf(info,
+                                "shard_source_host:%s\r\n"
+                                "shard_source_port:%d\r\n"
+                                "shard_source_link_status:%s\r\n",
+                                server.primary_host, server.primary_port,
+                                server.repl_state == REPL_STATE_CONNECTED ? "up" : "down");
+        } else if (server.primary_host) {
             long long replica_repl_offset = 1;
             long long replica_read_repl_offset = 1;
 
@@ -7092,9 +7127,9 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
                                     "offset=%lld,lag=%ld,type=%s",
                                     replica_id, replica_ip, replica->repl_data->replica_listening_port, state,
                                     replica->repl_data->repl_ack_off, lag,
-                                    replica->flag.repl_rdb_channel                                ? "rdb-channel"
-                                    : replica->repl_data->repl_state == REPLICA_STATE_BG_RDB_LOAD ? "main-channel"
-                                                                                                  : "replica");
+                                    replica->repl_data->advertised_shard_topology ? "shard-replica" : replica->flag.repl_rdb_channel                            ? "rdb-channel"
+                                                                                                  : replica->repl_data->repl_state == REPLICA_STATE_BG_RDB_LOAD ? "main-channel"
+                                                                                                                                                                : "replica");
                 if (replica->repl_data->repl_compression) {
                     info = sdscatprintf(info,
                                         ",repl_compression=%s"
@@ -7957,6 +7992,16 @@ int serverIsSupervised(int mode) {
     if (ret) server.supervised_mode = mode;
 
     return ret;
+}
+
+/* A shard primary in a replica cluster retains its primary role while receiving shard replication. */
+bool isLocalReplica(void) {
+    return server.primary_host != NULL && !server.receiving_shard_replication;
+}
+
+/* During shard replication, the primary cluster expires keys and replicates the deletions. */
+bool isExpirationPrimary(void) {
+    return iAmPrimary() && !server.receiving_shard_replication;
 }
 
 int iAmPrimary(void) {

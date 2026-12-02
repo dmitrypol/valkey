@@ -1,0 +1,163 @@
+{
+    "SLOTTOPOLOGY": {
+        "summary": "Compares shard counts and slot ownership with a remote cluster. Shards are numbered by their first owned slot in each cluster, independent of node IDs and replica counts.",
+        "complexity": "O(N + S) for N nodes and S slots with stable ownership.",
+        "group": "cluster",
+        "since": "9.2.0",
+        "arity": -3,
+        "container": "CLUSTER",
+        "function": "clusterSlotTopologyCommand",
+        "command_flags": [
+            "NO_ASYNC_LOADING",
+            "ADMIN",
+            "STALE",
+            "NOSCRIPT",
+            "NO_MULTI",
+            "BLOCKING"
+        ],
+        "arguments": [
+            {
+                "name": "ip",
+                "type": "string",
+                "optional": true
+            },
+            {
+                "name": "port",
+                "type": "integer"
+            },
+            {
+                "name": "authentication",
+                "type": "oneof",
+                "optional": true,
+                "arguments": [
+                    {
+                        "token": "AUTH",
+                        "name": "auth",
+                        "display": "password",
+                        "type": "string"
+                    },
+                    {
+                        "token": "AUTH2",
+                        "name": "auth2",
+                        "type": "block",
+                        "arguments": [
+                            {
+                                "name": "username",
+                                "type": "string"
+                            },
+                            {
+                                "name": "password",
+                                "type": "string"
+                            }
+                        ]
+                    }
+                ]
+            }
+        ],
+        "reply_schema": {
+            "type": "object",
+            "properties": {
+                "status": {
+                    "oneOf": [
+                        {
+                            "const": "ALIGNED"
+                        },
+                        {
+                            "const": "MISMATCH"
+                        }
+                    ]
+                },
+                "shard_counts": {
+                    "type": "object",
+                    "properties": {
+                        "cluster1": {
+                            "type": "integer"
+                        },
+                        "cluster2": {
+                            "type": "integer"
+                        }
+                    },
+                    "additionalProperties": false
+                },
+                "mismatched_slots": {
+                    "oneOf": [
+                        {
+                            "type": "integer"
+                        },
+                        {
+                            "type": "null"
+                        }
+                    ]
+                },
+                "mismatches": {
+                    "type": "array",
+                    "items": {
+                        "oneOf": [
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "type": {
+                                        "const": "SHARD_COUNT_MISMATCH"
+                                    },
+                                    "message": {
+                                        "type": "string"
+                                    }
+                                },
+                                "additionalProperties": false
+                            },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "first_slot": {
+                                        "type": "integer"
+                                    },
+                                    "last_slot": {
+                                        "type": "integer"
+                                    },
+                                    "cluster1_owner": {
+                                        "oneOf": [
+                                            {
+                                                "type": "string"
+                                            },
+                                            {
+                                                "type": "null"
+                                            }
+                                        ]
+                                    },
+                                    "cluster2_owner": {
+                                        "oneOf": [
+                                            {
+                                                "type": "string"
+                                            },
+                                            {
+                                                "type": "null"
+                                            }
+                                        ]
+                                    },
+                                    "expected_cluster2_owner": {
+                                        "oneOf": [
+                                            {
+                                                "type": "string"
+                                            },
+                                            {
+                                                "type": "null"
+                                            }
+                                        ]
+                                    }
+                                },
+                                "additionalProperties": false
+                            }
+                        ]
+                    }
+                }
+            },
+            "additionalProperties": false
+        },
+        "acl_categories": [
+            "ADMIN",
+            "BLOCKING",
+            "DANGEROUS",
+            "SLOW"
+        ]
+    }
+}
