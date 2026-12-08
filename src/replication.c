@@ -1836,6 +1836,15 @@ void replconfCommand(client *c) {
         return;
     }
 
+    if (c->argc == 3 && !strcasecmp(objectGetVal(c->argv[1]), "get-slot-layout")) {
+        if (!server.cluster_enabled || !equalStringObjects(c->argv[2], shared.integers[1])) {
+            addReplyError(c, "Expected REPLCONF GET-SLOT-LAYOUT 1 in cluster mode");
+            return;
+        }
+        clusterReplySlotToShardMap(c);
+        return;
+    }
+
     initClientReplicationData(c);
 
     /* Process every option-value pair. */

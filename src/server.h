@@ -363,6 +363,7 @@ typedef enum blocking_type {
     BLOCKED_POSTPONE, /* Blocked by processCommand, re-try processing later. */
     BLOCKED_SHUTDOWN, /* SHUTDOWN. */
     BLOCKED_INUSE,    /* Key in use by background thread. */
+    BLOCKED_SLOTDIFF, /* Waiting for the upstream slot-to-shard map. */
     BLOCKED_NUM,      /* Number of blocked states. */
     BLOCKED_END       /* End of enumeration */
 } blocking_type;
@@ -1053,7 +1054,10 @@ typedef struct blockingState {
         listNode *generic_blocked_list_node;     /* generic placeholder for blocked clients utility lists.
                                                     Since a client cannot be blocked multiple times, we can assume
                                                     it will be held in only one extra utility list, so it is ok to maintain
-                                                    a union of these listNode references. */
+                                                    a union of these references. */
+
+        /* BLOCKED_SLOTDIFF */
+        struct slotToShardMapRequest *slot_to_shard_map_request;
     };
 
     /* BLOCKED_LIST, BLOCKED_ZSET and BLOCKED_STREAM or any other Keys related blocking */
@@ -4456,6 +4460,7 @@ void sunsubscribeCommand(client *c);
 void watchCommand(client *c);
 void unwatchCommand(client *c);
 void clusterCommand(client *c);
+void clusterSlotDiffCommand(client *c);
 void clusterKeySlotCommand(client *c);
 void clusterSlotStatsCommand(client *c);
 void clusterscanCommand(client *c);
