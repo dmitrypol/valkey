@@ -1,0 +1,127 @@
+{
+    "SLOTDIFF": {
+        "summary": "Reports differences in shard counts and slot-to-shard maps between the downstream and upstream clusters.",
+        "complexity": "O(N + S) for N cluster nodes and S hash slots.",
+        "group": "cluster",
+        "since": "9.2.0",
+        "arity": -3,
+        "container": "CLUSTER",
+        "function": "clusterSlotDiffCommand",
+        "command_flags": [
+            "NO_ASYNC_LOADING",
+            "ADMIN",
+            "STALE",
+            "NOSCRIPT",
+            "NO_MULTI",
+            "BLOCKING"
+        ],
+        "arguments": [
+            {
+                "name": "upstream-ip",
+                "type": "string",
+                "optional": true
+            },
+            {
+                "name": "upstream-port",
+                "type": "integer"
+            },
+            {
+                "name": "authentication",
+                "type": "block",
+                "token": "AUTH",
+                "optional": true,
+                "arguments": [
+                    {
+                        "name": "username",
+                        "type": "string"
+                    },
+                    {
+                        "name": "password",
+                        "type": "string"
+                    }
+                ]
+            }
+        ],
+        "reply_schema": {
+            "type": "object",
+            "properties": {
+                "status": {
+                    "oneOf": [
+                        {
+                            "const": "ALIGNED"
+                        },
+                        {
+                            "const": "MISMATCH"
+                        }
+                    ]
+                },
+                "shard_counts": {
+                    "type": "object",
+                    "properties": {
+                        "downstream": {
+                            "type": "integer"
+                        },
+                        "upstream": {
+                            "type": "integer"
+                        }
+                    },
+                    "additionalProperties": false
+                },
+                "mismatched_slots": {
+                    "type": "integer"
+                },
+                "differences": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "downstream_shard": {
+                                "oneOf": [
+                                    {
+                                        "type": "string"
+                                    },
+                                    {
+                                        "type": "null"
+                                    }
+                                ]
+                            },
+                            "ranges": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "first_slot": {
+                                            "type": "integer"
+                                        },
+                                        "last_slot": {
+                                            "type": "integer"
+                                        },
+                                        "upstream_shard": {
+                                            "oneOf": [
+                                                {
+                                                    "type": "string"
+                                                },
+                                                {
+                                                    "type": "null"
+                                                }
+                                            ]
+                                        }
+                                    },
+                                    "additionalProperties": false
+                                }
+                            }
+                        },
+                        "additionalProperties": false
+                    }
+                }
+            },
+            "additionalProperties": false
+        },
+        "acl_categories": [
+            "ADMIN",
+            "BLOCKING",
+            "DANGEROUS",
+            "SLOW"
+        ]
+    }
+}

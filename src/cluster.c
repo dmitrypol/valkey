@@ -878,6 +878,8 @@ void clusterCommandHelp(client *c) {
         "SLOTS",
         "    Return information about slots range mappings. Each range is made of:",
         "    start, end, primary and replicas IP addresses, ports and ids",
+        "SLOTDIFF [<upstream-ip>] <upstream-port> [AUTH <username> <password>]",
+        "    Compare the downstream and upstream shard counts and slot-to-shard maps.",
         "SLOT-STATS",
         "    Return an array of slot usage statistics for slots assigned to the current node.",
         "SHARDS",

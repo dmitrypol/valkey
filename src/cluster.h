@@ -82,6 +82,16 @@ sds genClusterInfoString(sds info);
 /* handle implementation specific debug cluster commands. Return 1 if handled, 0 otherwise. */
 int handleDebugClusterCommand(client *c);
 const char **clusterDebugCommandExtendedHelp(void);
+/* Version 1 slot-to-shard map. Fields are in network byte order. Zero marks an unstable or unassigned slot. */
+typedef struct clusterSlotToShardMap {
+    uint32_t shards;
+    uint16_t owners[CLUSTER_SLOTS];
+} clusterSlotToShardMap;
+
+void clusterGetSlotToShardMap(clusterSlotToShardMap *map);
+void clusterReplySlotToShardMap(client *c);
+void clusterCancelSlotDiff(client *c);
+
 /* handle implementation specific cluster commands. Return 1 if handled, 0 otherwise. */
 int clusterCommandSpecial(client *c);
 const char **clusterCommandExtendedHelp(void);

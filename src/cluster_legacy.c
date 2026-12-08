@@ -8836,6 +8836,30 @@ void clusterCommandSetSlot(client *c) {
     addReply(c, shared.ok);
 }
 
+/* Independent clusters use different shard IDs. Number owners by their first
+ * assigned slot, even if that slot is migrating, to keep the labels stable. */
+void clusterGetSlotToShardMap(clusterSlotToShardMap *map) {
+    map->shards = htonl(dictSize(server.cluster->shards));
+    dict *owners = dictCreate(&clusterSlotDictType);
+    bool migrating = clusterIsAnySlotImporting() || clusterIsAnySlotExporting();
+    for (int slot = 0; slot < CLUSTER_SLOTS; slot++) {
+        clusterNode *owner = server.cluster->slots[slot];
+        map->owners[slot] = 0;
+        if (!owner || !nodeIsPrimary(owner)) continue;
+
+        dictEntry *existing;
+        dictEntry *entry = dictAddRaw(owners, owner, &existing);
+        if (entry) dictSetUnsignedIntegerVal(entry, dictSize(owners));
+
+        if (isSlotUnclaimed(slot) || !nodeHasAddr(owner) || !nodeInNormalState(owner) ||
+            getImportingSlotSource(slot) || getMigratingSlotDest(slot) ||
+            (migrating && (clusterIsSlotImporting(slot) || clusterIsSlotExporting(slot))))
+            continue;
+        map->owners[slot] = htons(dictGetUnsignedIntegerVal(entry ? entry : existing));
+    }
+    dictRelease(owners);
+}
+
 int clusterCommandSpecial(client *c) {
     if (!strcasecmp(objectGetVal(c->argv[1]), "meet") && (c->argc == 4 || c->argc == 5)) {
         /* CLUSTER MEET <ip> <port> [cport] */
