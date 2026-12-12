@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1740" height="760" viewBox="0 0 1740 760" role="img" aria-label="Planned switchover for sharded cross-region replication">
+<defs><marker id="arrow" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="12" markerHeight="12" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L12 6 L0 12 Z" fill="#3e756b"/></marker></defs>
+<rect x="0" y="0" width="1740" height="760" rx="0" fill="#ffffff" stroke="none" stroke-width="2"/>
+<text x="42" y="66" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="52" font-weight="700" text-anchor="start">Planned switchover</text>
+<text x="44" y="109" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="28" font-weight="400" text-anchor="start">Sharded OCI Cache cross-region replication</text>
+<rect x="42" y="149" width="534" height="557" rx="18" fill="#f2efeb" stroke="#b6aca1" stroke-width="2"/>
+<rect x="66" y="173" width="486" height="64" rx="10" fill="#2e2a27" stroke="none" stroke-width="2"/>
+<text x="86" y="215" fill="#ffffff" font-family="Arial, Helvetica, sans-serif" font-size="31" font-weight="700" text-anchor="start">1. Block writes</text>
+<rect x="603" y="149" width="534" height="557" rx="18" fill="#f2efeb" stroke="#b6aca1" stroke-width="2"/>
+<rect x="627" y="173" width="486" height="64" rx="10" fill="#2e2a27" stroke="none" stroke-width="2"/>
+<text x="647" y="215" fill="#ffffff" font-family="Arial, Helvetica, sans-serif" font-size="31" font-weight="700" text-anchor="start">2. Verify catch-up</text>
+<rect x="1164" y="149" width="534" height="557" rx="18" fill="#f2efeb" stroke="#b6aca1" stroke-width="2"/>
+<rect x="1188" y="173" width="486" height="64" rx="10" fill="#2e2a27" stroke="none" stroke-width="2"/>
+<text x="1208" y="215" fill="#ffffff" font-family="Arial, Helvetica, sans-serif" font-size="31" font-weight="700" text-anchor="start">3. Switch roles</text>
+<rect x="66" y="267" width="486" height="97" rx="14" fill="#f9e5e1" stroke="#923629" stroke-width="2"/>
+<text x="86" y="304" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="27" font-weight="700" text-anchor="start">Region A · Primary</text>
+<text x="86" y="337" fill="#923629" font-family="Arial, Helvetica, sans-serif" font-size="21" font-weight="400" text-anchor="start">Set the cluster to read-only</text>
+<rect x="66" y="444" width="486" height="97" rx="14" fill="#ffffff" stroke="#b6aca1" stroke-width="2"/>
+<text x="86" y="481" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="27" font-weight="700" text-anchor="start">Region B · Replica</text>
+<text x="86" y="514" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="21" font-weight="400" text-anchor="start">Read-only</text>
+<line x1="88" y1="379" x2="88" y2="429" stroke="#3e756b" stroke-width="4" marker-end="url(#arrow)"/>
+<text x="113" y="410" fill="#3e756b" font-family="Arial, Helvetica, sans-serif" font-size="20" font-weight="700" text-anchor="start">Replication continues from A to B</text>
+<text x="66" y="598" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="22" font-weight="700" text-anchor="start">Run the write-mode command once.</text>
+<text x="66" y="634" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="20" font-weight="400" text-anchor="start">Wait until every shard primary in Region A</text>
+<text x="66" y="663" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="20" font-weight="400" text-anchor="start">enforces read-only mode.</text>
+<rect x="627" y="267" width="486" height="97" rx="14" fill="#ffffff" stroke="#b6aca1" stroke-width="2"/>
+<text x="647" y="304" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="27" font-weight="700" text-anchor="start">Region A · Primary</text>
+<text x="647" y="337" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="21" font-weight="400" text-anchor="start">Capture each shard’s final offset</text>
+<rect x="627" y="444" width="486" height="97" rx="14" fill="#e1eeea" stroke="#3e756b" stroke-width="2"/>
+<text x="647" y="481" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="27" font-weight="700" text-anchor="start">Region B · Replica</text>
+<text x="647" y="514" fill="#3e756b" font-family="Arial, Helvetica, sans-serif" font-size="21" font-weight="400" text-anchor="start">Verify each shard has reached its offset</text>
+<line x1="649" y1="379" x2="649" y2="429" stroke="#3e756b" stroke-width="4" marker-end="url(#arrow)"/>
+<text x="674" y="410" fill="#3e756b" font-family="Arial, Helvetica, sans-serif" font-size="20" font-weight="700" text-anchor="start">Final writes replicate from A to B</text>
+<text x="627" y="598" fill="#923629" font-family="Arial, Helvetica, sans-serif" font-size="22" font-weight="700" text-anchor="start">Check every shard pair.</text>
+<text x="627" y="634" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="20" font-weight="400" text-anchor="start">Promote only after all downstream shards</text>
+<text x="627" y="663" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="20" font-weight="400" text-anchor="start">have caught up.</text>
+<rect x="1188" y="267" width="486" height="97" rx="14" fill="#ffffff" stroke="#b6aca1" stroke-width="2"/>
+<text x="1208" y="304" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="27" font-weight="700" text-anchor="start">Region A · Former primary</text>
+<text x="1208" y="337" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="21" font-weight="400" text-anchor="start">Reconfigure as a read-only replica</text>
+<rect x="1188" y="444" width="486" height="97" rx="14" fill="#e1eeea" stroke="#3e756b" stroke-width="2"/>
+<text x="1208" y="481" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="27" font-weight="700" text-anchor="start">Region B · New primary</text>
+<text x="1208" y="514" fill="#3e756b" font-family="Arial, Helvetica, sans-serif" font-size="21" font-weight="400" text-anchor="start">Promote and enable writes</text>
+<line x1="1210" y1="429" x2="1210" y2="379" stroke="#3e756b" stroke-width="4" marker-end="url(#arrow)"/>
+<text x="1235" y="410" fill="#3e756b" font-family="Arial, Helvetica, sans-serif" font-size="20" font-weight="700" text-anchor="start">Replication reverses from B to A</text>
+<text x="1188" y="598" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="22" font-weight="700" text-anchor="start">Region B now serves writes.</text>
+<text x="1188" y="634" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="20" font-weight="400" text-anchor="start">Region A stays read-only and follows</text>
+<text x="1188" y="663" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="20" font-weight="400" text-anchor="start">the new primary.</text>
+</svg>

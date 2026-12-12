@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1740" height="760" viewBox="0 0 1740 760" role="img" aria-label="Two replica joins, two snapshot offsets">
+<defs><marker id="arrow" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="12" markerHeight="12" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L12 6 L0 12 Z" fill="#3e756b"/></marker></defs>
+<rect x="0" y="0" width="1740" height="760" rx="0" fill="#ffffff" stroke="none" stroke-width="2"/>
+<text x="42" y="68" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="51" font-weight="700">Two replicas, two snapshot offsets</text>
+<text x="44" y="111" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="27" font-weight="400">Both replicas follow the same primary replication history.</text>
+<rect x="42" y="150" width="816" height="494" rx="18" fill="#f2efeb" stroke="#b6aca1" stroke-width="2"/>
+<rect x="64" y="173" width="772" height="57" rx="9" fill="#2e2a27" stroke="none" stroke-width="2"/>
+<text x="84" y="211" fill="#ffffff" font-family="Arial, Helvetica, sans-serif" font-size="30" font-weight="700">1. First replica joins</text>
+<rect x="64" y="251" width="772" height="97" rx="14" fill="#ffffff" stroke="#b6aca1" stroke-width="2"/>
+<text x="84" y="286" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="26" font-weight="700">Primary dataset ≈ 1 MB</text>
+<text x="84" y="321" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="24" font-weight="400">Replication ID A · Stream offset 1,200,000</text>
+<line x1="89" y1="363" x2="89" y2="426" stroke="#3e756b" stroke-width="4" marker-end="url(#arrow)"/>
+<text x="116" y="402" fill="#3e756b" font-family="Arial, Helvetica, sans-serif" font-size="24" font-weight="700">Snapshot + replication ID A + offset 1,200,000</text>
+<rect x="64" y="441" width="772" height="97" rx="14" fill="#e1eeea" stroke="#3e756b" stroke-width="2"/>
+<text x="84" y="477" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="26" font-weight="700">Replica 1</text>
+<text x="84" y="512" fill="#3e756b" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="400">Loads the snapshot. Streams from byte 1,200,001.</text>
+<text x="66" y="586" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="22" font-weight="400">Replica 1 keeps applying new writes from stream A.</text>
+<rect x="882" y="150" width="816" height="494" rx="18" fill="#f2efeb" stroke="#b6aca1" stroke-width="2"/>
+<rect x="904" y="173" width="772" height="57" rx="9" fill="#2e2a27" stroke="none" stroke-width="2"/>
+<text x="924" y="211" fill="#ffffff" font-family="Arial, Helvetica, sans-serif" font-size="30" font-weight="700">2. Second replica joins later</text>
+<rect x="904" y="251" width="772" height="97" rx="14" fill="#ffffff" stroke="#b6aca1" stroke-width="2"/>
+<text x="924" y="286" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="26" font-weight="700">Primary dataset ≈ 2 MB</text>
+<text x="924" y="321" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="24" font-weight="400">Replication ID A · Stream offset 2,600,000</text>
+<line x1="929" y1="363" x2="929" y2="426" stroke="#3e756b" stroke-width="4" marker-end="url(#arrow)"/>
+<text x="956" y="402" fill="#3e756b" font-family="Arial, Helvetica, sans-serif" font-size="24" font-weight="700">Snapshot + replication ID A + offset 2,600,000</text>
+<rect x="904" y="441" width="772" height="97" rx="14" fill="#e1eeea" stroke="#3e756b" stroke-width="2"/>
+<text x="924" y="477" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="26" font-weight="700">Replica 2</text>
+<text x="924" y="512" fill="#3e756b" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="400">Loads the snapshot. Streams from byte 2,600,001.</text>
+<text x="906" y="586" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="22" font-weight="400">Replica 1 is already streaming. Replica 2 loads the newer snapshot.</text>
+<rect x="42" y="675" width="1656" height="47" rx="9" fill="#f9e5e1" stroke="#923629" stroke-width="2"/>
+<text x="63" y="706" fill="#923629" font-family="Arial, Helvetica, sans-serif" font-size="22" font-weight="700">Offsets are illustrative stream positions. Snapshot file sizes may differ from the dataset sizes shown.</text>
+</svg>

@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1740" height="760" viewBox="0 0 1740 760" role="img" aria-label="Cross-cluster replication recovery">
+<defs><marker id="teal" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="12" markerHeight="12" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L12 6 L0 12 Z" fill="#3e756b"/></marker><marker id="rust" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="12" markerHeight="12" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L12 6 L0 12 Z" fill="#923629"/></marker></defs>
+<rect x="0" y="0" width="1740" height="760" rx="0" fill="#ffffff" stroke="none" stroke-width="2"/>
+<text x="42" y="66" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="52" font-weight="700" text-anchor="start">Cross-cluster replication recovery</text>
+<text x="44" y="108" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="27" font-weight="400" text-anchor="start">How each shard reconnects after connectivity loss, an election, or a restart</text>
+<rect x="42" y="143" width="534" height="134" rx="14" fill="#f2efeb" stroke="#b6aca1" stroke-width="2"/>
+<text x="65" y="179" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="27" font-weight="700" text-anchor="start">Network interruption</text>
+<text x="65" y="218" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="400" text-anchor="start">Reuse the attachment’s last applied</text>
+<text x="65" y="248" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="400" text-anchor="start">upstream offset.</text>
+<line x1="310" y1="287" x2="310" y2="321" stroke="#3e756b" stroke-width="4" marker-end="url(#teal)"/>
+<rect x="603" y="143" width="534" height="134" rx="14" fill="#f2efeb" stroke="#b6aca1" stroke-width="2"/>
+<text x="626" y="179" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="27" font-weight="700" text-anchor="start">Upstream election</text>
+<text x="626" y="218" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="400" text-anchor="start">Reconnect to the new shard primary</text>
+<text x="626" y="248" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="400" text-anchor="start">and check its replication history.</text>
+<line x1="871" y1="287" x2="871" y2="321" stroke="#3e756b" stroke-width="4" marker-end="url(#teal)"/>
+<rect x="1164" y="143" width="534" height="134" rx="14" fill="#f2efeb" stroke="#b6aca1" stroke-width="2"/>
+<text x="1187" y="179" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="27" font-weight="700" text-anchor="start">Downstream election or restart</text>
+<text x="1187" y="218" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="400" text-anchor="start">Recover the attachment and a checkpoint</text>
+<text x="1187" y="248" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="400" text-anchor="start">that matches the receiving node’s dataset.</text>
+<line x1="1432" y1="287" x2="1432" y2="321" stroke="#3e756b" stroke-width="4" marker-end="url(#teal)"/>
+<rect x="42" y="331" width="1656" height="152" rx="14" fill="#f2efeb" stroke="#b6aca1" stroke-width="2"/>
+<rect x="62" y="351" width="1616" height="45" rx="8" fill="#2e2a27" stroke="none" stroke-width="2"/>
+<text x="83" y="382" fill="#ffffff" font-family="Arial, Helvetica, sans-serif" font-size="28" font-weight="700" text-anchor="start">Revalidate the shard pairing and request partial resync</text>
+<text x="84" y="437" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="25" font-weight="700" text-anchor="start">PSYNC &lt;upstream replication ID&gt; &lt;last applied offset + 1&gt;</text>
+<text x="84" y="468" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="22" font-weight="400" text-anchor="start">Can the downstream verify its checkpoint, and does the upstream backlog cover the requested range?</text>
+<line x1="446" y1="495" x2="446" y2="535" stroke="#3e756b" stroke-width="4" marker-end="url(#teal)"/>
+<line x1="1289" y1="495" x2="1289" y2="535" stroke="#923629" stroke-width="4" marker-end="url(#rust)"/>
+<rect x="42" y="547" width="816" height="139" rx="14" fill="#e1eeea" stroke="#3e756b" stroke-width="2"/>
+<text x="66" y="586" fill="#3e756b" font-family="Arial, Helvetica, sans-serif" font-size="30" font-weight="700" text-anchor="start">Yes · Partial resync</text>
+<text x="66" y="626" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="24" font-weight="400" text-anchor="start">Resume from the requested offset.</text>
+<text x="66" y="657" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="22" font-weight="400" text-anchor="start">Only the missing stream data crosses regions.</text>
+<rect x="882" y="547" width="816" height="139" rx="14" fill="#f9e5e1" stroke="#923629" stroke-width="2"/>
+<text x="906" y="586" fill="#923629" font-family="Arial, Helvetica, sans-serif" font-size="30" font-weight="700" text-anchor="start">No · Full resync</text>
+<text x="906" y="626" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="24" font-weight="400" text-anchor="start">Load a fresh snapshot for this shard.</text>
+<text x="906" y="657" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="22" font-weight="400" text-anchor="start">Other shards can continue independently.</text>
+<text x="44" y="728" fill="#2e2a27" font-family="Arial, Helvetica, sans-serif" font-size="22" font-weight="400" text-anchor="start">If authentication or shard pairing fails, reject the connection before either sync path.</text>
+</svg>
