@@ -49,6 +49,7 @@
 #include "io_threads.h"
 #include "bio.h"
 
+#include <ctype.h>
 #include <stdlib.h>
 #include <sys/types.h>
 #include <sys/socket.h>
@@ -141,6 +142,9 @@ int auxAnnounceClientTlsPortPresent(clusterNode *n);
 int auxReplicaPrioritySetter(clusterNode *n, void *value, size_t length);
 sds auxReplicaPriorityGetter(clusterNode *n, sds s);
 int auxReplicaPriorityPresent(clusterNode *n);
+static int auxCcrSetter(clusterNode *n, void *value, size_t length);
+static sds auxCcrGetter(clusterNode *n, sds s);
+static int auxCcrPresent(clusterNode *n);
 static void clusterBuildMessageHdrLight(clusterMsgLight *hdr, int type, size_t msglen);
 static void clusterBuildMessageHdr(clusterMsg *hdr, int type, size_t msglen);
 int freeClusterLink(clusterLink *link);
@@ -436,6 +440,7 @@ typedef enum {
     af_announce_client_tls_port,
     af_availability_zone,
     af_replica_priority,
+    af_ccr,
     af_count, /* must be the last field */
 } auxFieldIndex;
 
@@ -454,6 +459,7 @@ auxFieldHandler auxFieldHandlers[] = {
     {"client-tls-port", auxAnnounceClientTlsPortSetter, auxAnnounceClientTlsPortGetter, auxAnnounceClientTlsPortPresent},
     {"availability-zone", auxAvailabilityZoneSetter, auxAvailabilityZoneGetter, auxAvailabilityZonePresent},
     {"replica-priority", auxReplicaPrioritySetter, auxReplicaPriorityGetter, auxReplicaPriorityPresent},
+    {"ccr", auxCcrSetter, auxCcrGetter, auxCcrPresent},
 };
 
 int auxShardIdSetter(clusterNode *n, void *value, size_t length) {
@@ -670,6 +676,166 @@ int auxReplicaPriorityPresent(clusterNode *n) {
     return n->replica_priority != 0;
 }
 
+/* nodes.conf only. Keep compact JSON on the node so loading a combined
+ * view needs neither a local role nor live connections. The bundled JSON
+ * codec requires Lua and loses duplicate object keys. This fixed-depth
+ * grammar accepts keys in any order and only unescaped schema strings. */
+#define CCR_MAX_ENCODED_LEN (64 * 1024)
+
+static bool ccrConsume(const char **p, const char *token) {
+    size_t len = strlen(token);
+    if (strncmp(*p, token, len) != 0) return false;
+    *p += len;
+    return true;
+}
+
+static bool ccrReadId(const char **p, rax *ids) {
+    if (!ccrConsume(p, "\"")) return false;
+    const char *end = strchr(*p, '"');
+    if (!end || verifyClusterNodeId(*p, end - *p) != C_OK) return false;
+    if (!raxTryInsert(ids, (unsigned char *)*p, CLUSTER_NAMELEN, NULL, NULL)) return false;
+    *p = end + 1;
+    return true;
+}
+
+static bool ccrReadIp(const char **p) {
+    if (!ccrConsume(p, "\"")) return false;
+    const char *end = strchr(*p, '"');
+    char ip[INET6_ADDRSTRLEN];
+    struct in6_addr addr;
+    if (!end || end - *p >= (ptrdiff_t)sizeof(ip)) return false;
+    memcpy(ip, *p, end - *p);
+    ip[end - *p] = '\0';
+    *p = end + 1;
+    return inet_pton(AF_INET, ip, &addr) == 1 || inet_pton(AF_INET6, ip, &addr) == 1;
+}
+
+static bool ccrReadMember(const char **p, rax *nodes, int *primaries) {
+    bool id = false, role = false, ip = false, port = false;
+    if (!ccrConsume(p, "{")) return false;
+    do {
+        if (!id && ccrConsume(p, "\"node-id\":")) {
+            if (!ccrReadId(p, nodes)) return false;
+            id = true;
+        } else if (!role && ccrConsume(p, "\"role\":")) {
+            if (ccrConsume(p, "\"primary\"")) {
+                (*primaries)++;
+            } else if (!ccrConsume(p, "\"replica\"")) {
+                return false;
+            }
+            role = true;
+        } else if (!ip && ccrConsume(p, "\"ip\":")) {
+            if (!ccrReadIp(p)) return false;
+            ip = true;
+        } else if (!port && ccrConsume(p, "\"port\":")) {
+            size_t len = strspn(*p, "0123456789");
+            long long value;
+            if (!string2ll(*p, len, &value) || value < 1 || value > 65535) return false;
+            *p += len;
+            port = true;
+        } else {
+            return false;
+        }
+    } while (ccrConsume(p, ","));
+    return id && role && ip && port && ccrConsume(p, "}");
+}
+
+static bool ccrReadShard(const char **p, rax *shards, rax *nodes, bool upstream) {
+    bool id = false, members = false;
+    int primaries = 0;
+    if (!ccrConsume(p, "{")) return false;
+    do {
+        if (!id && ccrConsume(p, "\"shard-id\":")) {
+            if (!ccrReadId(p, shards)) return false;
+            id = true;
+        } else if (!members && ccrConsume(p, "\"nodes\":[")) {
+            /* Downstream shards currently retain only the last known primary. */
+            do {
+                if (!ccrReadMember(p, nodes, &primaries)) return false;
+            } while (upstream && ccrConsume(p, ","));
+            if (!ccrConsume(p, "]") || primaries != 1) return false;
+            members = true;
+        } else {
+            return false;
+        }
+    } while (ccrConsume(p, ","));
+    return id && members && ccrConsume(p, "}");
+}
+
+static bool ccrValidTopology(const char *p) {
+    /* Check identity across the row independently of array position. */
+    rax *shards = raxNew(), *nodes = raxNew();
+    bool valid = false;
+    if (ccrConsume(&p, "{\"upstream\":")) {
+        valid = ccrReadShard(&p, shards, nodes, true) && !strcmp(p, "}");
+    } else if (ccrConsume(&p, "{\"downstreams\":[")) {
+        if (*p != ']') {
+            do {
+                if (!ccrReadShard(&p, shards, nodes, false)) goto done;
+            } while (ccrConsume(&p, ","));
+        }
+        valid = !strcmp(p, "]}");
+    }
+done:
+    raxFree(shards);
+    raxFree(nodes);
+    return valid;
+}
+
+static bool ccrSafeByte(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+           c == '-' || c == '_' || c == '.';
+}
+
+static int auxCcrSetter(clusterNode *n, void *value, size_t length) {
+    if (n->ccr || !length || length > CCR_MAX_ENCODED_LEN) return C_ERR;
+    const char *encoded = value;
+    sds json = sdsnewlen(SDS_NOINIT, length);
+    size_t len = 0;
+    for (size_t i = 0; i < length; i++) {
+        unsigned char c = encoded[i];
+        if (c == '%') {
+            if (i + 2 >= length || !isxdigit((unsigned char)encoded[i + 1]) ||
+                !isxdigit((unsigned char)encoded[i + 2])) {
+                goto invalid;
+            }
+            char hex[3] = {encoded[i + 1], encoded[i + 2], 0};
+            c = strtol(hex, NULL, 16);
+            if (!c) goto invalid;
+            i += 2;
+        } else if (!ccrSafeByte(c)) {
+            goto invalid;
+        }
+        json[len++] = c;
+    }
+    sdssetlen(json, len);
+    json[len] = '\0';
+    if (!ccrValidTopology(json)) goto invalid;
+    n->ccr = json;
+    return C_OK;
+invalid:
+    sdsfree(json);
+    return C_ERR;
+}
+
+static sds auxCcrGetter(clusterNode *n, sds s) {
+    static const char hex[] = "0123456789ABCDEF";
+    for (size_t i = 0; i < sdslen(n->ccr); i++) {
+        unsigned char c = n->ccr[i];
+        if (ccrSafeByte(c)) {
+            s = sdscatlen(s, &c, 1);
+        } else {
+            char escape[] = {'%', hex[c >> 4], hex[c & 15]};
+            s = sdscatlen(s, escape, sizeof(escape));
+        }
+    }
+    return s;
+}
+
+static int auxCcrPresent(clusterNode *n) {
+    return n->ccr != NULL;
+}
+
 /* clusterLink send queue blocks */
 typedef struct {
     size_t totlen; /* Total length of this block including the message */
@@ -831,9 +997,7 @@ int clusterLoadConfig(char *filename) {
         }
 
         /* All fields after hostname are auxiliary and they take on
-         * the format of "aux=val" where both aux and val can contain
-         * characters that pass the isValidAuxChar check only. The order
-         * of the aux fields is insignificant. */
+         * the format of "aux=val". The order is insignificant. */
         int aux_tcp_port = 0;
         int aux_tls_port = 0;
         for (int i = 2; i < aux_argc; i++) {
@@ -848,17 +1012,6 @@ int clusterLoadConfig(char *filename) {
                 goto fmterr;
             }
 
-            /* Validate that both aux and value contain valid characters only */
-            for (unsigned j = 0; j < 2; j++) {
-                if (!isValidAuxString(field_argv[j], sdslen(field_argv[j]))) {
-                    /* Invalid aux field format */
-                    sdsfreesplitres(field_argv, field_argc);
-                    sdsfreesplitres(aux_argv, aux_argc);
-                    sdsfreesplitres(argv, argc);
-                    goto fmterr;
-                }
-            }
-
             /* Note that we don't expect lots of aux fields in the foreseeable
              * future so a linear search is completely fine. */
             int field_found = 0;
@@ -870,7 +1023,10 @@ int clusterLoadConfig(char *filename) {
                 field_found = 1;
                 aux_tcp_port |= j == af_tcp_port;
                 aux_tls_port |= j == af_tls_port;
-                if (auxFieldHandlers[j].setter(n, field_argv[1], sdslen(field_argv[1])) != C_OK) {
+                /* Exact lookup validates the name. Only CCR permits percent
+                 * escapes and validates its encoded alphabet in the setter. */
+                if ((j != af_ccr && !isValidAuxString(field_argv[1], sdslen(field_argv[1]))) ||
+                    auxFieldHandlers[j].setter(n, field_argv[1], sdslen(field_argv[1])) != C_OK) {
                     /* Invalid aux field format */
                     sdsfreesplitres(field_argv, field_argc);
                     sdsfreesplitres(aux_argv, aux_argc);
@@ -1846,6 +2002,9 @@ void clusterReset(int hard) {
     int j;
     bool new_shard = false;
 
+    sdsfree(myself->ccr);
+    myself->ccr = NULL;
+
     /* Close slots, reset manual failover state. */
     clusterCloseAllSlots();
     resetManualFailover();
@@ -2231,6 +2390,7 @@ clusterNode *createClusterNode(char *nodename, int flags) {
     node->announce_client_ipv4 = sdsempty();
     node->announce_client_ipv6 = sdsempty();
     node->hostname = sdsempty();
+    node->ccr = NULL;
     node->human_nodename = sdsempty();
     node->availability_zone = sdsempty();
     node->tcp_port = 0;
@@ -2472,6 +2632,7 @@ void freeClusterNode(clusterNode *n) {
 
     /* Free these members after links are freed, as freeClusterLink may access them. */
     sdsfree(n->hostname);
+    sdsfree(n->ccr);
     sdsfree(n->human_nodename);
     sdsfree(n->availability_zone);
     sdsfree(n->announce_client_ipv4);
