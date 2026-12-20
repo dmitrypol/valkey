@@ -1619,6 +1619,7 @@ void clusterInit(void) {
     int saveconf = 0;
 
     server.cluster = zmalloc(sizeof(struct clusterState));
+    server.cluster->ccr_peers = NULL;
     server.cluster->myself = NULL;
     server.cluster->currentEpoch = 0;
     server.cluster->state = CLUSTER_FAIL;
@@ -2590,6 +2591,11 @@ void clusterAddNodeToShard(const char *shard_id, clusterNode *node) {
 }
 
 void clusterRemoveNodeFromShard(clusterNode *node) {
+    /* Versions belong to a shard. Replica migration must not carry them across shards. */
+    if (node == myself) {
+        zfree(server.cluster->ccr_peers);
+        server.cluster->ccr_peers = NULL;
+    }
     sds s = sdsnewlen(node->shard_id, CLUSTER_NAMELEN);
     dictEntry *de = dictFind(server.cluster->shards, s);
     if (de != NULL) {
@@ -3765,13 +3771,94 @@ writePortPingExtIfNonzero(uint32_t *totlen_ptr, clusterMsgPingExt **cursor_ptr, 
     return 1;
 }
 
+static size_t ccrPayloadSize(const clusterMsgPingExtCcrShardPeers *snapshot) {
+    return sizeof(*snapshot) + ntohs(snapshot->peer_count) * sizeof(clusterMsgCcrPeer);
+}
+
+/* The 16-bit count bounds the size calculation. Check it before accessing any peer. */
+static bool validCcrSnapshot(const clusterMsgPingExtCcrShardPeers *snapshot, size_t len) {
+    if (len < sizeof(*snapshot) || len != ccrPayloadSize(snapshot)) return false;
+    int count = ntohs(snapshot->peer_count);
+    if (snapshot->role == CCR_DETACHED) return count == 0;
+    if (!count || (snapshot->role != CCR_UPSTREAM && snapshot->role != CCR_DOWNSTREAM)) return false;
+
+    bool upstream = snapshot->role == CCR_UPSTREAM;
+    int primaries = 0;
+    dict *seen = dictCreate(&clusterNodesDictType);
+    bool valid = false;
+    for (int i = 0; i < count; i++) {
+        const clusterMsgCcrPeer *peer = &snapshot->peers[i];
+        struct in6_addr addr;
+        if (verifyClusterNodeId(peer->shard_id, CLUSTER_NAMELEN) != C_OK ||
+            verifyClusterNodeId(peer->node_id, CLUSTER_NAMELEN) != C_OK ||
+            !memchr(peer->ip, 0, sizeof(peer->ip)) ||
+            (inet_pton(AF_INET, peer->ip, &addr) != 1 && inet_pton(AF_INET6, peer->ip, &addr) != 1) ||
+            !peer->port || peer->role > 1) goto done;
+        if (upstream && !peer->role) goto done;
+        if (!upstream && memcmp(peer->shard_id, snapshot->peers[0].shard_id, CLUSTER_NAMELEN)) goto done;
+        primaries += peer->role;
+
+        /* One primary per downstream shard, or distinct members of one upstream shard. */
+        sds id = sdsnewlen(upstream ? peer->shard_id : peer->node_id, CLUSTER_NAMELEN);
+        if (dictAdd(seen, id, NULL) != DICT_OK) {
+            sdsfree(id);
+            goto done;
+        }
+    }
+    valid = upstream || primaries == 1;
+done:
+    dictRelease(seen);
+    return valid;
+}
+
+/* Keep a single owned wire image for relaying, including versioned detaches. */
+static void installCcrSnapshot(const clusterMsgPingExtCcrShardPeers *snapshot, size_t len) {
+    clusterMsgPingExtCcrShardPeers *copy = zmalloc(len);
+    memcpy(copy, snapshot, len);
+    memset(copy->unused, 0, sizeof(copy->unused));
+    for (int i = 0; i < ntohs(copy->peer_count); i++) {
+        clusterMsgCcrPeer *peer = &copy->peers[i];
+        memset(peer->unused, 0, sizeof(peer->unused));
+    }
+    zfree(server.cluster->ccr_peers);
+    server.cluster->ccr_peers = copy;
+}
+
+/* Only local changes advance the version. Promotion retains the last learned version. */
+static int clusterSetCcrShardPeers(clusterMsgPingExtCcrShardPeers *snapshot, size_t len) {
+    if (!nodeIsPrimary(myself) || !validCcrSnapshot(snapshot, len)) return C_ERR;
+    clusterMsgPingExtCcrShardPeers *current = server.cluster->ccr_peers;
+    uint64_t version = current ? ntohu64(current->version) : 0;
+    if (version == UINT64_MAX) return C_ERR;
+    snapshot->version = htonu64(version + 1);
+    installCcrSnapshot(snapshot, len);
+    return C_OK;
+}
+
+static void processCcrSnapshot(clusterNode *sender, clusterMsgPingExt *ext) {
+    size_t len = getPingExtLength(ext) - sizeof(*ext);
+    const clusterMsgPingExtCcrShardPeers *snapshot = (const void *)ext->ext;
+    if (len < sizeof(*snapshot) || !snapshot->version) return;
+    clusterMsgPingExtCcrShardPeers *current = server.cluster->ccr_peers;
+    if (current) {
+        if (ntohu64(snapshot->version) < ntohu64(current->version)) return;
+        if (snapshot->version == current->version &&
+            (sender != myself->replicaof || (len == ccrPayloadSize(current) && !memcmp(current, snapshot, len)))) return;
+    }
+    if (validCcrSnapshot(snapshot, len)) installCcrSnapshot(snapshot, len);
+}
+
+static clusterMsgPingExtCcrShardPeers *ccrSnapshotForNode(clusterNode *dest) {
+    return dest && !nodeInHandshake(dest) && areInSameShard(dest, myself) ? server.cluster->ccr_peers : NULL;
+}
+
 /* 1. If a NULL hdr is provided, compute the extension size;
  * 2. If a non-NULL hdr is provided, write the ping
  *    extensions at the start of the cursor. This function
  *    will update the cursor to point to the end of the
  *    written extension and will return the amount of bytes
  *    written. */
-static uint32_t writePingExtensions(clusterMsg *hdr, int gossipcount) {
+static uint32_t writePingExtensions(clusterMsg *hdr, int gossipcount, clusterNode *dest) {
     uint16_t extensions = 0;
     uint32_t totlen = 0;
     clusterMsgPingExt *cursor = NULL;
@@ -3842,6 +3929,18 @@ static uint32_t writePingExtensions(clusterMsg *hdr, int gossipcount) {
             cursor = getNextPingExt(cursor);
         }
         totlen += getReplicaPriorityExtSize();
+        extensions++;
+    }
+
+    clusterMsgPingExtCcrShardPeers *snapshot = ccrSnapshotForNode(dest);
+    if (snapshot) {
+        size_t len = ccrPayloadSize(snapshot);
+        uint32_t size = getAlignedPingExtSize(len);
+        if (cursor) {
+            cursor->unused = 0;
+            memcpy(preparePingExt(cursor, CLUSTERMSG_EXT_TYPE_CCR_SHARD_PEERS, size), snapshot, len);
+        }
+        totlen += size;
         extensions++;
     }
 
@@ -3917,6 +4016,7 @@ int clusterProcessPingExtensions(clusterMsg *hdr, clusterLink *link) {
     int ext_clientport = 0;
     int ext_clienttlsport = 0;
     char *ext_shardid = NULL;
+    clusterMsgPingExt *ccr = NULL;
     unsigned int ext_replica_priority = 0;
     uint16_t extensions = ntohs(hdr->extensions);
     /* Loop through all the extensions and process them */
@@ -3986,6 +4086,8 @@ int clusterProcessPingExtensions(clusterMsg *hdr, clusterLink *link) {
             clusterMsgPingExtAvailabilityZone *availability_zone_ext =
                 (clusterMsgPingExtAvailabilityZone *)&(ext->ext[0].availability_zone);
             ext_availability_zone = getLoadableStringExtension(availability_zone_ext->availability_zone);
+        } else if (type == CLUSTERMSG_EXT_TYPE_CCR_SHARD_PEERS) {
+            ccr = ext;
         } else if (type == CLUSTERMSG_EXT_TYPE_REPLICA_PRIORITY) {
             clusterMsgPingExtReplicaPriority *priority_ext = (clusterMsgPingExtReplicaPriority *)&(ext->ext[0].replica_priority);
             ext_replica_priority = ntohl(priority_ext->replica_priority);
@@ -4012,6 +4114,11 @@ int clusterProcessPingExtensions(clusterMsg *hdr, clusterLink *link) {
      * so a node that doesn't advertise the extension (old version, reverted to
      * the default, or simply set to 0) is consistently treated as priority 0. */
     updateReplicaPriority(sender, ext_replica_priority);
+    /* Require both known membership and the explicit shard ID from this heartbeat. */
+    if (ccr && ext_shardid && areInSameShard(sender, myself) &&
+        !memcmp(ext_shardid, myself->shard_id, CLUSTER_NAMELEN))
+        processCcrSnapshot(sender, ccr);
+
     /* If the node did not send us a shard-id extension, it means the sender
      * does not support it (old version), node->shard_id is randomly generated.
      * A cluster-wide consensus for the node's shard_id is not necessary.
@@ -4171,7 +4278,9 @@ int clusterIsValidPacket(clusterLink *link) {
 
         /* If there is extension data, which doesn't have a fixed length,
          * loop through them and validate the length of it now. */
+        if (extensions && !(msg->mflags[0] & CLUSTERMSG_FLAG0_EXT_DATA)) return 0;
         if (msg->mflags[0] & CLUSTERMSG_FLAG0_EXT_DATA) {
+            bool seen_shard_id = false, seen_ccr = false;
             clusterMsgPingExt *ext = getInitialPingExt(msg, count);
             while (extensions--) {
                 /* Make sure there is at least enough memory for the extension information so
@@ -4184,6 +4293,14 @@ int clusterIsValidPacket(clusterLink *link) {
                     return 0;
                 }
                 uint32_t extlen = getPingExtLength(ext);
+                if (extlen < sizeof(*ext)) return 0;
+                if (ntohs(ext->type) == CLUSTERMSG_EXT_TYPE_SHARDID) {
+                    if (seen_shard_id || extlen != getShardIdPingExtSize()) return 0;
+                    seen_shard_id = true;
+                } else if (ntohs(ext->type) == CLUSTERMSG_EXT_TYPE_CCR_SHARD_PEERS) {
+                    if (seen_ccr) return 0;
+                    seen_ccr = true;
+                }
                 if (extlen % 8 != 0) {
                     serverLog(LL_WARNING, "Received a %s packet without proper padding (%d bytes)",
                               clusterGetMessageTypeString(type), (int)extlen);
@@ -5593,7 +5710,7 @@ void clusterSendPing(clusterLink *link, int type) {
     /* If the link or the node indicates that it supports extensions, then we
      * pass the extensions. */
     if (linkSupportsExtension(link) || (link->node && nodeSupportsExtensions(link->node))) {
-        estlen += writePingExtensions(NULL, 0);
+        estlen += writePingExtensions(NULL, 0, link->node);
     }
     /* Note: clusterBuildMessageHdr() expects the buffer to be always at least
      * sizeof(clusterMsg) or more. */
@@ -5678,7 +5795,7 @@ void clusterSendPing(clusterLink *link, int type) {
     uint32_t totlen = 0;
 
     if (linkSupportsExtension(link) || (link->node && nodeSupportsExtensions(link->node))) {
-        totlen += writePingExtensions(hdr, gossipcount);
+        totlen += writePingExtensions(hdr, gossipcount, link->node);
     } else {
         serverLog(LL_DEBUG, "Unable to send extensions data, however setting ext data flag to true");
         hdr->mflags[0] |= CLUSTERMSG_FLAG0_EXT_DATA;
@@ -8546,6 +8663,40 @@ int handleDebugClusterCommand(client *c) {
         return 1;
     }
 
+    if (!strcasecmp(objectGetVal(c->argv[1]), "CCR-SHARD-PEERS")) {
+        if (c->argc == 2 || (c->argc == 4 && !strcasecmp(objectGetVal(c->argv[2]), "FOR"))) {
+            clusterMsgPingExtCcrShardPeers *snapshot = server.cluster->ccr_peers;
+            if (c->argc == 4) {
+                sds id = objectGetVal(c->argv[3]);
+                snapshot = ccrSnapshotForNode(clusterLookupNode(id, sdslen(id)));
+            }
+            if (snapshot)
+                addReplyBulkCBuffer(c, snapshot, ccrPayloadSize(snapshot));
+            else
+                addReplyNull(c);
+        } else if (c->argc == 3) {
+            sds raw = objectGetVal(c->argv[2]);
+            size_t len = sdslen(raw);
+            if (!nodeIsPrimary(myself)) {
+                addReplyError(c, "Only a primary can change CCR shard peers");
+            } else if (len > sizeof(clusterMsgPingExtCcrShardPeers) + UINT16_MAX * sizeof(clusterMsgCcrPeer)) {
+                addReplyError(c, "CCR payload too large");
+            } else {
+                /* SDS data may be unaligned. */
+                clusterMsgPingExtCcrShardPeers *snapshot = zmalloc(len);
+                memcpy(snapshot, raw, len);
+                if (clusterSetCcrShardPeers(snapshot, len) == C_OK)
+                    addReply(c, shared.ok);
+                else
+                    addReplyError(c, "Invalid CCR snapshot or exhausted version");
+                zfree(snapshot);
+            }
+        } else {
+            addReplyErrorObject(c, shared.syntaxerr);
+        }
+        return 1;
+    }
+
     if (c->argc == 5 && !strcasecmp(objectGetVal(c->argv[1]), "CLUSTERLINK") && !strcasecmp(objectGetVal(c->argv[2]), "KILL")) {
         /* Find the node. */
         clusterNode *n = clusterLookupNode(objectGetVal(c->argv[4]), sdslen(objectGetVal(c->argv[4])));
@@ -8637,7 +8788,9 @@ int clusterNodeIsNoFailover(clusterNode *node) {
 }
 
 const char **clusterDebugCommandExtendedHelp(void) {
-    static const char *help[] = {"CLUSTERLINK KILL <to|from|all> <node-id>",
+    static const char *help[] = {"CCR-SHARD-PEERS [<binary-payload> | FOR <node-id>]",
+                                 "    Read or replace the CCR snapshot, or show the payload for a destination.",
+                                 "CLUSTERLINK KILL <to|from|all> <node-id>",
                                  "    Kills the link based on the direction to/from (both) with the provided node.",
                                  "CLUSTER-REPLICA-PRIORITY <node-id>",
                                  "    Return the replica priority this node knows about <node-id>.",
