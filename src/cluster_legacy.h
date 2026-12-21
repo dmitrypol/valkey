@@ -250,6 +250,7 @@ typedef enum {
     CLUSTERMSG_EXT_TYPE_CLIENT_TLS_PORT,
     CLUSTERMSG_EXT_TYPE_AVAILABILITY_ZONE,
     CLUSTERMSG_EXT_TYPE_REPLICA_PRIORITY,
+    CLUSTERMSG_EXT_TYPE_CCR_SHARD_PEERS,
 } clusterMsgPingtypes;
 
 /* Helper function for making sure extensions are eight byte aligned. */
@@ -297,6 +298,36 @@ typedef struct {
 typedef struct {
     unsigned int replica_priority; /* The replica priority. */
 } clusterMsgPingExtReplicaPriority;
+
+enum {
+    CCR_DETACHED,
+    CCR_UPSTREAM,
+    CCR_DOWNSTREAM
+};
+
+/* CCR snapshots are relayed in network byte order. Cluster bus extensions
+ * must have a length that is a multiple of 8 bytes. The unused fields pad
+ * the header and each peer record to a multiple of 8 bytes, keeping the
+ * extension aligned for any peer count. */
+typedef struct {
+    char shard_id[CLUSTER_NAMELEN];
+    char node_id[CLUSTER_NAMELEN];
+    char ip[NET_IP_STR_LEN]; /* NUL-terminated IPv4 or IPv6 literal. */
+    uint16_t port;
+    uint8_t role; /* 0 = replica, 1 = primary. */
+    uint8_t unused[7];
+} clusterMsgCcrPeer;
+
+typedef struct {
+    uint64_t version;
+    uint16_t peer_count;
+    uint8_t role; /* CCR_DETACHED, CCR_UPSTREAM or CCR_DOWNSTREAM. */
+    uint8_t unused[5];
+    clusterMsgCcrPeer peers[];
+} clusterMsgPingExtCcrShardPeers;
+
+static_assert(sizeof(clusterMsgCcrPeer) == 136, "");
+static_assert(sizeof(clusterMsgPingExtCcrShardPeers) == 16, "");
 
 typedef struct {
     uint32_t length; /* Total length of this extension message (including this header) */
@@ -537,6 +568,7 @@ struct clusterState {
     dict *nodes;            /* Hash table of name -> clusterNode structures */
     dict *shards;           /* Hash table of shard_id -> list (of nodes) structures */
     dict *nodes_black_list; /* Nodes we don't re-add for a few seconds. */
+    clusterMsgPingExtCcrShardPeers *ccr_peers;
     dict *migrating_slots_to;
     dict *importing_slots_from;
     clusterNode *slots[CLUSTER_SLOTS];

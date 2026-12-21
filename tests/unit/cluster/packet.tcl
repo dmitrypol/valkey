@@ -518,3 +518,39 @@ start_cluster 2 0 {tags {external:skip cluster tls:skip}} {
         assert_equal 1 [regexp -all {myself} [R 0 cluster nodes]]
     }
 }
+
+start_cluster 1 1 {tags {external:skip cluster tls:skip}} {
+    test "CCR requires the sender's explicit matching shard ID and an exact peer count" {
+        set port [srv -1 port]
+        set bus [expr {[srv 0 port] + 10000}]
+        set sender [R 1 cluster myid]
+        set primary [R 0 cluster myid]
+        set shard [R 0 cluster myshardid]
+        wait_replica_online [srv 0 client]
+        pause_process [srv -1 pid]
+
+        # PING as the known replica. Put CCR before SHARDID to exercise extension ordering.
+        set base [create_cluster_meet_packet $sender $port [expr {$port + 10000}] 0 2 4]
+        set base [string replace $base 12 13 [binary format S 0]]
+        set base [string replace $base 2128 2167 $primary]
+        set base [string replace $base 2250 2251 [binary format S 2]]
+        set detached [binary format WScx5 9 0 0]
+        set malformed [binary format WScx5 10 1 2]
+        foreach {owner payload} [list {} $detached [string repeat f 40] $detached $shard $malformed $shard $detached] {
+            set packet $base
+            append packet [binary format ISS 24 10 0] $payload
+            if {$owner eq {}} {
+                set packet [string replace $packet 2214 2215 [binary format S 1]]
+            } else {
+                append packet [binary format ISS 48 3 0] $owner
+            }
+            set packet [string replace $packet 4 7 [binary format I [string length $packet]]]
+            send_forged_ping $packet $bus
+            if {$owner eq $shard && $payload eq $detached} {
+                assert_equal $detached [R 0 debug ccr-shard-peers]
+            } else {
+                assert_equal {} [R 0 debug ccr-shard-peers]
+            }
+        }
+    }
+}
