@@ -111,8 +111,10 @@ Control plane can add a replacement as a replica in the same shard and promote i
 Slot ownership passes from the old primary to the new primary, while the shard's slot ranges stay the same.
 No separate operator slot assignment or resharding is required.
 
-If a single-node downstream shard fails, the control plane replaces the server and runs `CLULSTER MEET` and sets `cluster-ccr-role downstream`.
-Failed node gets restored data via replication from upstream which also assigns the appropriate slots.
+If a single-node downstream shard fails, the control plane replaces the server and runs `CLUSTER MEET`.
+CP also assigns slots to the new node and sets `cluster-ccr-role downstream`.  
+CP runs `CLUSTER SHARDREPLICATE` pointing to the IP of the upstream shard primary.  
+The failed node gets restored data via replication from upstream shard.  
 
 ## Role transitions
 

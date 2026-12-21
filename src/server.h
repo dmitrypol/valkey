@@ -682,6 +682,11 @@ typedef struct {
     mstime_t end;
 } pause_event;
 
+enum {
+    CLUSTER_CCR_ROLE_UPSTREAM,
+    CLUSTER_CCR_ROLE_DOWNSTREAM
+};
+
 /* Ways that a clusters endpoint can be described */
 typedef enum {
     CLUSTER_ENDPOINT_TYPE_IP = 0,          /* Show IP address */
@@ -1623,7 +1628,7 @@ struct sentinelConfig {
 struct sharedObjectsStruct {
     robj *ok, *err, *emptybulk, *czero, *cone, *pong, *space, *queued, *null[4], *nullarray[4], *emptymap[4],
         *emptyset[4], *emptyarray, *wrongtypeerr, *nokeyerr, *syntaxerr, *sameobjecterr, *outofrangeerr, *noscripterr,
-        *loadingerr, *slowevalerr, *slowscripterr, *slowmoduleerr, *bgsaveerr, *primarydownerr, *roreplicaerr,
+        *loadingerr, *slowevalerr, *slowscripterr, *slowmoduleerr, *bgsaveerr, *primarydownerr, *roreplicaerr, *roccrerr,
         *loadingerr_variants[2], *slowevalerr_variants[2], *slowscripterr_variants[2], *slowmoduleerr_variants[2],
         *bgsaveerr_variants[2],
         *execaborterr, *noautherr, *noreplicaserr, *busykeyerr, *oomerr, *plus, *messagebulk, *pmessagebulk,
@@ -2523,6 +2528,7 @@ struct valkeyServer {
     char *cluster_announce_client_ipv6;                    /* IPv6 for clients, to announce on cluster bus. */
     char *cluster_announce_hostname;                       /* hostname to announce on cluster bus. */
     char *cluster_announce_human_nodename;                 /* Human readable node name assigned to a node. */
+    int cluster_ccr_role;                                  /* Node-local cross-cluster replication role. */
     int cluster_preferred_endpoint_type;                   /* Use the announced hostname when available. */
     int cluster_announce_port;                             /* base port to announce on cluster bus. */
     int cluster_announce_tls_port;                         /* TLS port to announce on cluster bus. */
@@ -3117,6 +3123,10 @@ typedef struct clusterScanCtx {
  *----------------------------------------------------------------------------*/
 
 extern struct valkeyServer server;
+
+static inline bool isClusterCcrDownstream(void) {
+    return server.cluster_enabled && server.cluster_ccr_role == CLUSTER_CCR_ROLE_DOWNSTREAM;
+}
 
 static inline bool onServerMainThread(void) {
     return pthread_equal(server.main_thread_id, pthread_self()) != 0;

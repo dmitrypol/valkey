@@ -8951,6 +8951,17 @@ void clusterCommandSetSlot(client *c) {
 }
 
 int clusterCommandSpecial(client *c) {
+    if (isClusterCcrDownstream() && !mustObeyClient(c)) {
+        const char *subcommand = objectGetVal(c->argv[1]);
+        if (!strcasecmp(subcommand, "addslots") || !strcasecmp(subcommand, "addslotsrange") ||
+            !strcasecmp(subcommand, "delslots") || !strcasecmp(subcommand, "delslotsrange") ||
+            !strcasecmp(subcommand, "flushslots") || !strcasecmp(subcommand, "setslot") ||
+            !strcasecmp(subcommand, "cancelslotmigrations") || !strcasecmp(subcommand, "reset")) {
+            addReplyErrorFormat(c, "CLUSTER %s is not allowed on a downstream CCR node", subcommand);
+            return 1;
+        }
+    }
+
     if (!strcasecmp(objectGetVal(c->argv[1]), "meet") && (c->argc == 4 || c->argc == 5)) {
         /* CLUSTER MEET <ip> <port> [cport] */
         long long port, cport;
