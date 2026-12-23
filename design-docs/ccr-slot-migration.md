@@ -12,6 +12,7 @@ The only connection between clusters is replication, there is no cross cluster g
 - [CCR with ASM](#ccr-with-asm)
 - [Rollback during ASM](#rollback-during-asm)
 - [Control plane responsibilities](#control-plane-responsibilities)
+- [Production code and test hooks](#production-code-and-test-hooks)
 - [Open questions and risks](#open-questions-and-risks)
 - [References](#references)
 
@@ -346,6 +347,13 @@ The control plane starts the migration upstream and verifies the result in each 
 3. Before moving the same slots again, use `CLUSTER SHARDS` in the upstream
    cluster and each downstream cluster to verify that the expected shard owns
    the slots. See [Open questions and risks](#open-questions-and-risks) if the handoff stalls.
+
+## Production code and test hooks
+
+- [`src/cluster_migrateslots.c`](../src/cluster_migrateslots.c) will manage the downstream import state and coordinate the request, grant, and claim. The target keeps the import hidden until it can claim the slot after a matching grant.
+- [`src/cluster_legacy.c`](../src/cluster_legacy.c) will handle slot ownership checks and the source-side grant, including removing the source's remaining keys and returning the same grant on retry without repeating cleanup.
+
+In the prototype, the [Tcl test](../tests/unit/cluster/ccr-slot-migration.tcl) relays the upstream replication records and drives the handoff through `DEBUG SLOTMIGRATION CCR-IMPORT`, `CCR-REQUEST`, `CCR-GRANT`, and `CCR-CLAIM`. The production CCR path will call the handoff logic directly. If a test still needs to drive a specific stage, [`src/debug.c`](../src/debug.c) can expose it through a thin wrapper around the same logic.
 
 ## Open questions and risks
 
