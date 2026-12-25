@@ -449,6 +449,10 @@ void debugCommand(client *c) {
             "    Show low level info about `key` and associated value.",
             "    Some fields of the default behavior may be time consuming to fetch,",
             "    and `fast` can be passed to avoid fetching them.",
+            "CCR-INFO SET <scenario> | CLEAR",
+            "    Simulate CLUSTER INFO CCR on this node or restore its real view.",
+            "    Scenarios: upstream-two-downstreams, upstream-one-downstream, downstream-streaming,",
+            "    downstream-disconnected, downstream-syncing, downstream-unattached.",
             "DROP-CLUSTER-PACKET-FILTER <packet-type>",
             "    Drop all packets that match the filtered type. Set to -1 allow all packets or -2 to drop all packets.",
             "CLOSE-CLUSTER-LINK-ON-PACKET-DROP <0|1>",
@@ -667,6 +671,8 @@ void debugCommand(client *c) {
         server.dirty = 0; /* Prevent AOF / replication */
         serverLog(LL_NOTICE, "Append Only File loaded by DEBUG LOADAOF");
         addReply(c, shared.ok);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "ccr-info")) {
+        clusterDebugCcrInfo(c);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "drop-cluster-packet-filter") && c->argc == 3) {
         long packet_type;
         if (getLongFromObjectOrReply(c, c->argv[2], &packet_type, NULL) != C_OK) return;
