@@ -396,6 +396,9 @@ void execCommand(client *c) {
                                 "This command is no longer allowed for the "
                                 "following reason: %s",
                                 reason);
+        } else if (isClusterCcrDownstream() && !mustObeyClient(c) && (getCommandFlags(c) & CMD_WRITE)) {
+            /* A preceding CONFIG SET in this transaction may have changed the role. */
+            addReplyErrorObject(c, shared.roccrerr);
         } else {
             if (c->id == CLIENT_ID_AOF)
                 call(c, CMD_CALL_NONE);

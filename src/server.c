@@ -2311,6 +2311,7 @@ void createSharedObjects(void) {
     createSharedObjectsForCompat(1);
     updateSharedObjectsWithCompat();
     shared.primarydownerr = createSharedString("-MASTERDOWN Link with MASTER is down and replica-serve-stale-data is set to 'no'.\r\n");
+    shared.roccrerr = createSharedString("-READONLY Cannot write to a downstream CCR node.\r\n");
     shared.roreplicaerr = createSharedString("-READONLY You can't write against a read only replica.\r\n");
     shared.noautherr = createSharedString("-NOAUTH Authentication required.\r\n");
     shared.oomerr = createSharedString("-OOM command not allowed when used memory > 'maxmemory'.\r\n");
@@ -5056,6 +5057,11 @@ int processCommand(client *c) {
             rejectCommandSds(c, err, 1);
             return C_OK;
         }
+    }
+
+    if (is_write_command && isClusterCcrDownstream() && !obey_client) {
+        rejectCommand(c, shared.roccrerr, 1);
+        return C_OK;
     }
 
     /* Don't accept write commands if there are not enough good replicas and

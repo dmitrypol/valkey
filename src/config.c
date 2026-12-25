@@ -151,6 +151,11 @@ configEnum protected_action_enum[] = {
     {"local", PROTECTED_ACTION_ALLOWED_LOCAL},
     {NULL, 0}};
 
+static configEnum cluster_ccr_role_enum[] = {
+    {"upstream", CLUSTER_CCR_ROLE_UPSTREAM},
+    {"downstream", CLUSTER_CCR_ROLE_DOWNSTREAM},
+    {NULL, 0}};
+
 configEnum cluster_preferred_endpoint_type_enum[] = {
     {"ip", CLUSTER_ENDPOINT_TYPE_IP},
     {"hostname", CLUSTER_ENDPOINT_TYPE_HOSTNAME},
@@ -958,6 +963,24 @@ void configSetCommand(client *c) {
             err_arg_name = objectGetVal(c->argv[2 + i * 2]);
             invalid_args = 1;
             continue;
+        }
+
+        /* Check the runtime role before setting any option in the batch.
+         * Startup accepts either role regardless of cluster-enabled ordering. */
+        if (!strcmp(config->name, "cluster-ccr-role")) {
+            if (!server.cluster_enabled) {
+                errstr = "Cannot set cluster-ccr-role outside cluster mode.";
+            } else if (server.cluster_ccr_role == CLUSTER_CCR_ROLE_UPSTREAM &&
+                       !strcasecmp(objectGetVal(c->argv[3 + i * 2]), "downstream") &&
+                       (clusterIsAnySlotImporting() || clusterIsAnySlotExporting() ||
+                        isAnySlotInManualImportingState() || isAnySlotInManualMigratingState())) {
+                errstr = "Cannot switch to downstream while a slot migration is active.";
+            }
+            if (errstr) {
+                err_arg_name = config->name;
+                invalid_args = 1;
+                continue;
+            }
         }
 
         if (server.loading && config->flags & DENY_LOADING_CONFIG) {
@@ -3634,6 +3657,7 @@ standardConfig static_configs[] = {
     createEnumConfig("enable-protected-configs", NULL, IMMUTABLE_CONFIG, protected_action_enum, server.enable_protected_configs, PROTECTED_ACTION_ALLOWED_NO, NULL, NULL),
     createEnumConfig("enable-debug-command", NULL, IMMUTABLE_CONFIG, protected_action_enum, server.enable_debug_cmd, PROTECTED_ACTION_ALLOWED_NO, NULL, NULL),
     createEnumConfig("enable-module-command", NULL, IMMUTABLE_CONFIG, protected_action_enum, server.enable_module_cmd, PROTECTED_ACTION_ALLOWED_NO, NULL, NULL),
+    createEnumConfig("cluster-ccr-role", NULL, MODIFIABLE_CONFIG, cluster_ccr_role_enum, server.cluster_ccr_role, CLUSTER_CCR_ROLE_UPSTREAM, NULL, NULL),
     createEnumConfig("cluster-preferred-endpoint-type", NULL, MODIFIABLE_CONFIG, cluster_preferred_endpoint_type_enum, server.cluster_preferred_endpoint_type, CLUSTER_ENDPOINT_TYPE_IP, NULL, invalidateClusterSlotsResp),
     createEnumConfig("cluster-config-save-behavior", NULL, MODIFIABLE_CONFIG, cluster_configfile_save_behavior_enum, server.cluster_configfile_save_behavior, CLUSTER_CONFIGFILE_SAVE_BEHAVIOR_SYNC, NULL, NULL),
     createEnumConfig("propagation-error-behavior", NULL, MODIFIABLE_CONFIG, propagation_error_behavior_enum, server.propagation_error_behavior, PROPAGATION_ERR_BEHAVIOR_IGNORE, NULL, NULL),

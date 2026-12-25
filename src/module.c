@@ -7059,10 +7059,11 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
                 goto cleanup;
             }
 
-            if (server.primary_host && server.repl_replica_ro && !obey_client) {
+            if (!obey_client && (isClusterCcrDownstream() || (server.primary_host && server.repl_replica_ro))) {
                 errno = ESPIPE;
                 if (error_as_call_replies) {
-                    reply_error_msg = sdsdup(objectGetVal(shared.roreplicaerr));
+                    robj *err = isClusterCcrDownstream() ? shared.roccrerr : shared.roreplicaerr;
+                    reply_error_msg = sdsdup(objectGetVal(err));
                 }
                 goto cleanup;
             }

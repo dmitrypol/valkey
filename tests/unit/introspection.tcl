@@ -1335,6 +1335,7 @@ start_server {tags {"introspection"}} {
             repl-mptcp
             always-show-logo
             syslog-enabled
+            cluster-ccr-role
             cluster-enabled
             disable-thp
             aclfile
