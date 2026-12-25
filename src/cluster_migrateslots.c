@@ -89,6 +89,13 @@ typedef struct slotMigrationJob {
                                                * tracking a slot migration occurring somewhere else
                                                * (e.g. primary, or previous snapshot). */
 
+    /* The debug CCR relay drives a real import with two distinct grants. */
+    bool ccr_import;
+    bool ccr_upstream_granted;
+    bool ccr_upstream_finished;
+    bool ccr_control_record;
+    uint64_t ccr_source_epoch;
+
     /* State needed during client establishment */
     connection *conn; /* Connection to slot import source node. */
     sds response_buf;
@@ -926,9 +933,22 @@ void clusterCommandSyncSlotsFailoverGranted(client *c) {
                                "Unexpected state machine transition");
         return;
     }
+    /* This grant authorized the upstream takeover only. Keep the local
+     * import hidden, including on replicas, until its own source grants. */
+    if (c->slot_migration_job->ccr_import) {
+        c->slot_migration_job->ccr_upstream_granted = true;
+        c->slot_migration_job->ccr_control_record = true;
+        return;
+    }
     updateSlotMigrationJobState(c->slot_migration_job,
                                 SLOT_IMPORT_FAILOVER_GRANTED);
     clusterDoBeforeSleep(CLUSTER_TODO_HANDLE_SLOT_MIGRATION);
+}
+
+bool clusterConsumeCcrControlRecord(slotMigrationJob *job) {
+    if (!job->ccr_control_record) return false;
+    job->ccr_control_record = false;
+    return true;
 }
 
 /* Sent by a target primary to a replica in its shard to inform that an ongoing
@@ -941,6 +961,13 @@ void clusterCommandSyncSlotsFinish(client *c) {
         addReplyError(c, "CLUSTER SYNCSLOTS FINISH should only be used "
                          "by slot migration clients");
         return;
+    }
+
+    slotMigrationJob *import = c->slot_migration_job;
+    if (import && import->ccr_import) {
+        /* Even malformed FINISH records must not reach our local replicas. */
+        import->ccr_control_record = true;
+        preventCommandPropagation(c);
     }
 
     char *name = NULL;
@@ -983,6 +1010,20 @@ void clusterCommandSyncSlotsFinish(client *c) {
     /* Message is optional, state and name are required. */
     if (!state || !name) {
         addReplyErrorObject(c, shared.syntaxerr);
+        return;
+    }
+
+    if (import && import->ccr_import) {
+        if (memcmp(import->name, name, CLUSTER_NAMELEN) || import->ccr_upstream_finished) {
+            finishSlotMigrationJob(import, SLOT_MIGRATION_JOB_FAILED, "Unexpected CCR finish record");
+        } else if (!strcasecmp(state, "failed")) {
+            finishSlotMigrationJob(import, SLOT_MIGRATION_JOB_FAILED, message);
+        } else if (!strcasecmp(state, "success") && import->ccr_upstream_granted &&
+                   import->state == SLOT_IMPORT_FAILOVER_REQUESTED) {
+            import->ccr_upstream_finished = true;
+        } else {
+            finishSlotMigrationJob(import, SLOT_MIGRATION_JOB_FAILED, "Invalid CCR handoff sequence");
+        }
         return;
     }
 
@@ -2961,4 +3002,157 @@ void clusterCommandSyncSlots(client *c) {
         return;
     }
     addReplyErrorObject(c, shared.syntaxerr);
+}
+
+/* ------------------------------- CCR HANDOFF ------------------------------ */
+
+typedef struct ccrHandoffRequest {
+    slotMigrationJob *job;
+    int slot;
+    clusterNode *source;
+} ccrHandoffRequest;
+
+static const char *clusterLookupCcrImport(sds name, ccrHandoffRequest *request) {
+    slotMigrationJob *job = clusterLookupMigrationJob(name);
+    if (!job || job->type != SLOT_MIGRATION_IMPORT || !job->client || listLength(job->slot_ranges) != 1)
+        return "No matching active CCR import";
+
+    slotRange *range = listNodeValue(listFirst(job->slot_ranges));
+    clusterNode *source = getNodeBySlot(range->start_slot);
+    if (range->start_slot != range->end_slot || !source || !nodeIsPrimary(source) ||
+        memcmp(source->name, job->source_node_name, CLUSTER_NAMELEN))
+        return "Expected one slot with the original source";
+
+    request->job = job;
+    request->slot = range->start_slot;
+    request->source = source;
+    return NULL;
+}
+
+static const char *clusterMarkCcrImport(sds name) {
+    ccrHandoffRequest request;
+    const char *err = clusterLookupCcrImport(name, &request);
+    if (err) return err;
+
+    slotMigrationJob *job = request.job;
+    if (job->ccr_import || job->state != SLOT_IMPORT_WAIT_ACK) return "CCR import is not ready for handoff";
+    job->ccr_import = true;
+    job->ccr_source_epoch = request.source->configEpoch;
+    return NULL;
+}
+
+/* Recheck the original source epoch both when requesting and when claiming the slot. */
+static const char *clusterGetCcrHandoffRequest(sds name, ccrHandoffRequest *request) {
+    const char *err = clusterLookupCcrImport(name, request);
+    if (err) return err;
+
+    slotMigrationJob *job = request->job;
+    if (!job->ccr_upstream_finished || job->state != SLOT_IMPORT_FAILOVER_REQUESTED ||
+        job->ccr_source_epoch != request->source->configEpoch)
+        return "CCR import is not ready for handoff";
+    return NULL;
+}
+
+static const char *clusterClaimCcrSlot(const ccrHandoffRequest *request, int slot, clusterNode *target) {
+    if (slot != request->slot || target != server.cluster->myself) return "Grant does not match the local import";
+    updateSlotMigrationJobState(request->job, SLOT_IMPORT_FAILOVER_GRANTED);
+    clusterDoBeforeSleep(CLUSTER_TODO_HANDLE_SLOT_MIGRATION);
+    return NULL;
+}
+
+static clusterNode *clusterValidateCcrHandoff(int slot, sds source_name, sds target_name, sds epoch) {
+    unsigned long long expected;
+    clusterNode *source = getNodeBySlot(slot);
+    clusterNode *target = clusterLookupNode(target_name, sdslen(target_name));
+    if (!source || sdslen(source_name) != CLUSTER_NAMELEN || memcmp(source->name, source_name, CLUSTER_NAMELEN) ||
+        !target || target == source || !nodeIsPrimary(target) || nodeFailed(target) ||
+        !string2ull(epoch, sdslen(epoch), &expected) || source->configEpoch != expected)
+        return NULL;
+    return target;
+}
+
+static void addReplyCcrHandoffRequest(client *c, const ccrHandoffRequest *request) {
+    addReplyArrayLen(c, 5);
+    addReplyBulkCBuffer(c, request->job->name, CLUSTER_NAMELEN);
+    addReplyBulkLongLong(c, request->slot);
+    addReplyBulkCBuffer(c, request->source->name, CLUSTER_NAMELEN);
+    addReplyBulkCBuffer(c, server.cluster->myself->name, CLUSTER_NAMELEN);
+    addReplyBulkLongLong(c, request->job->ccr_source_epoch);
+}
+
+static void debugGrantCcrSlot(client *c, int slot, clusterNode *target, sds name) {
+    bool retry = server.cluster->ccr_granted_slot == slot;
+    /* Only the resulting deletions belong in replication and the AOF. */
+    preventCommandPropagation(c);
+    if (getNodeBySlot(slot) != server.cluster->myself || clusterGrantCcrSlot(slot, target, name) != C_OK) {
+        addReplyError(c, "Conflicting grant");
+        return;
+    }
+    addReplyArrayLen(c, 6);
+    addReplyBulkCString(c, retry ? "REPLAY" : "GRANTED");
+    for (int i = 3; i < 8; i++) addReplyBulk(c, c->argv[i]);
+}
+
+/* Prototype transport boundary. The test relays the request and grant between primaries through DEBUG. */
+void clusterDebugCcrHandoff(client *c) {
+    if (!server.cluster_enabled || !nodeIsPrimary(server.cluster->myself) || isReplicatedClient(c)) {
+        addReplyError(c, "CCR handoff requires a cluster primary and a separate control connection");
+        return;
+    }
+    sds action = objectGetVal(c->argv[2]);
+    sds name = objectGetVal(c->argv[3]);
+    bool start = !strcasecmp(action, "ccr-import");
+    bool request = !strcasecmp(action, "ccr-request");
+    bool grant = !strcasecmp(action, "ccr-grant");
+    bool claim = !strcasecmp(action, "ccr-claim");
+    if (sdslen(name) != CLUSTER_NAMELEN ||
+        !(((start || request) && c->argc == 4) || ((grant || claim) && c->argc == 8))) {
+        addReplySubcommandSyntaxError(c);
+        return;
+    }
+
+    if (start) {
+        const char *err = clusterMarkCcrImport(name);
+        if (err) {
+            addReplyError(c, err);
+            return;
+        }
+        addReply(c, shared.ok);
+        return;
+    }
+
+    /* Check the local import before parsing a claim, preserving error precedence. */
+    ccrHandoffRequest handoff;
+    if (request || claim) {
+        const char *err = clusterGetCcrHandoffRequest(name, &handoff);
+        if (err) {
+            addReplyError(c, err);
+            return;
+        }
+        if (request) {
+            addReplyCcrHandoffRequest(c, &handoff);
+            return;
+        }
+    }
+
+    int slot = getSlotOrReply(c, c->argv[4]);
+    if (slot == -1) return;
+    sds source_name = objectGetVal(c->argv[5]);
+    sds target_name = objectGetVal(c->argv[6]);
+    sds epoch = objectGetVal(c->argv[7]);
+    clusterNode *target = clusterValidateCcrHandoff(slot, source_name, target_name, epoch);
+    if (!target) {
+        addReplyError(c, "Stale CCR ownership or invalid target");
+        return;
+    }
+    if (grant) {
+        debugGrantCcrSlot(c, slot, target, name);
+        return;
+    }
+    const char *err = clusterClaimCcrSlot(&handoff, slot, target);
+    if (err) {
+        addReplyError(c, err);
+        return;
+    }
+    addReply(c, shared.ok);
 }

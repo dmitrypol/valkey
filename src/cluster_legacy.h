@@ -538,6 +538,10 @@ struct clusterState {
     dict *shards;           /* Hash table of shard_id -> list (of nodes) structures */
     dict *nodes_black_list; /* Nodes we don't re-add for a few seconds. */
     dict *migrating_slots_to;
+    /* DEBUG SLOTMIGRATION CCR prototype: one outstanding, in-memory grant. */
+    int ccr_granted_slot;
+    char ccr_granted_job[CLUSTER_NAMELEN];
+    uint64_t ccr_granted_epoch;
     dict *importing_slots_from;
     clusterNode *slots[CLUSTER_SLOTS];
     list *slot_migration_jobs; /* List storing all slot migration jobs. Stored

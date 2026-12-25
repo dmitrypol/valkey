@@ -370,6 +370,8 @@ clusterNode *getMigratingSlotDest(int slot) {
 
 static void setMigratingSlotDest(int slot, clusterNode *node) {
     dictEntry *de = dictFind(server.cluster->migrating_slots_to, (void *)(intptr_t)slot);
+    if (server.cluster->ccr_granted_slot == slot && (!de || dictGetVal(de) != node))
+        server.cluster->ccr_granted_slot = -1;
     if (node == NULL) {
         if (de) dictDelete(server.cluster->migrating_slots_to, (void *)(intptr_t)slot);
         return;
@@ -1619,6 +1621,7 @@ void clusterInit(void) {
     int saveconf = 0;
 
     server.cluster = zmalloc(sizeof(struct clusterState));
+    server.cluster->ccr_granted_slot = -1;
     server.cluster->myself = NULL;
     server.cluster->currentEpoch = 0;
     server.cluster->state = CLUSTER_FAIL;
@@ -7544,6 +7547,7 @@ void clusterMoveNodeSlots(clusterNode *from_node, clusterNode *to_node, int *slo
 /* Clear the migrating / importing state for all the slots.
  * This is useful at initialization and when turning a primary into replica. */
 void clusterCloseAllSlots(void) {
+    server.cluster->ccr_granted_slot = -1;
     dictEmpty(server.cluster->migrating_slots_to, NULL);
     dictEmpty(server.cluster->importing_slots_from, NULL);
 }
@@ -9915,4 +9919,29 @@ void clusterHandleAcceptCompletion(connection *conn) {
     if ((conn->flags & CONN_FLAG_CLOSE_SCHEDULED) && !connHasRefs(conn)) {
         connClose(conn);
     }
+}
+
+/* ------------------------------- CCR HANDOFF ------------------------------ */
+
+/* Single-slot prototype. The caller has checked the current source and epoch.
+ * Keep the grant tied to the redirect so a retry never runs cleanup twice. */
+int clusterGrantCcrSlot(int slot, clusterNode *target, const char *name) {
+    struct clusterState *cluster = server.cluster;
+    if (cluster->ccr_granted_slot != -1) {
+        if (cluster->ccr_granted_slot != slot || getMigratingSlotDest(slot) != target ||
+            cluster->ccr_granted_epoch != cluster->myself->configEpoch ||
+            memcmp(cluster->ccr_granted_job, name, CLUSTER_NAMELEN))
+            return C_ERR;
+        return C_OK;
+    }
+    if (getMigratingSlotDest(slot) || getImportingSlotSource(slot) ||
+        clusterIsSlotExporting(slot) || clusterIsSlotImporting(slot))
+        return C_ERR;
+
+    setMigratingSlotDest(slot, target);
+    delKeysInSlot(slot, server.lazyfree_lazy_server_del, true, false);
+    cluster->ccr_granted_slot = slot;
+    cluster->ccr_granted_epoch = cluster->myself->configEpoch;
+    memcpy(cluster->ccr_granted_job, name, CLUSTER_NAMELEN);
+    return C_OK;
 }

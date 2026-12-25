@@ -36,6 +36,7 @@
 #include "quicklist.h"
 #include "fpconv_dtoa.h"
 #include "cluster.h"
+#include "cluster_migrateslots.h"
 #include "threads_mngr.h"
 #include "io_threads.h"
 #include "sds.h"
@@ -552,6 +553,10 @@ void debugCommand(client *c) {
             "    When set to 1, slot migrations will be prevented from pausing on the source node.",
             "SLOTMIGRATION PREVENT-FAILOVER <0|1>",
             "    When set to 1, slot migrations will be prevented from performing the slot-level failover on the target node.",
+            "SLOTMIGRATION CCR-IMPORT|CCR-REQUEST <name>",
+            "    Mark a single-slot import for CCR or get its handoff request after upstream success.",
+            "SLOTMIGRATION CCR-GRANT|CCR-CLAIM <name> <slot> <source> <target> <source-epoch>",
+            "    Test only. Grant deletes the source keys. Claim completes the target import.",
             "FORCE-FREE-PRIMARY-ASYNC <0|1>",
             "    Force freeClient on primary to use async path.",
             "PROTECT-CLIENT <id>",
@@ -701,6 +706,9 @@ void debugCommand(client *c) {
         }
         server.debug_cluster_failover_epoch = epoch;
         addReply(c, shared.ok);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "slotmigration") && c->argc >= 4 &&
+               !strncasecmp(objectGetVal(c->argv[2]), "ccr-", 4)) {
+        clusterDebugCcrHandoff(c);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "slotmigration") && c->argc == 4) {
         if (!strcasecmp(objectGetVal(c->argv[2]), "prevent-pause")) {
             server.debug_slot_migration_prevent_pause = (atoi(objectGetVal(c->argv[3])) != 0);
