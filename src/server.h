@@ -683,6 +683,11 @@ typedef struct {
     mstime_t end;
 } pause_event;
 
+enum {
+    CLUSTER_CCR_ROLE_UPSTREAM,
+    CLUSTER_CCR_ROLE_DOWNSTREAM
+};
+
 /* Ways that a clusters endpoint can be described */
 typedef enum {
     CLUSTER_ENDPOINT_TYPE_IP = 0,          /* Show IP address */
@@ -2530,6 +2535,7 @@ struct valkeyServer {
     char *cluster_announce_client_ipv6;                    /* IPv6 for clients, to announce on cluster bus. */
     char *cluster_announce_hostname;                       /* hostname to announce on cluster bus. */
     char *cluster_announce_human_nodename;                 /* Human readable node name assigned to a node. */
+    int cluster_ccr_role;                                  /* Node-local cross-cluster replication role. */
     int cluster_preferred_endpoint_type;                   /* Use the announced hostname when available. */
     int cluster_announce_port;                             /* base port to announce on cluster bus. */
     int cluster_announce_tls_port;                         /* TLS port to announce on cluster bus. */

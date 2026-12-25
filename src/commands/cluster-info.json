@@ -4,7 +4,7 @@
         "complexity": "O(1)",
         "group": "cluster",
         "since": "3.0.0",
-        "arity": 2,
+        "arity": -2,
         "container": "CLUSTER",
         "function": "clusterCommand",
         "command_flags": [
@@ -14,8 +14,16 @@
         "command_tips": [
             "NONDETERMINISTIC_OUTPUT"
         ],
+        "arguments": [
+            {
+                "name": "ccr",
+                "type": "pure-token",
+                "token": "CCR",
+                "optional": true
+            }
+        ],
         "reply_schema": {
-            "description": "A map between named fields and values in the form of <field>:<value> lines separated by newlines composed by the two bytes CRLF",
+            "description": "A text reply with CRLF-separated <field>:<value> lines and a # CCR section. With CCR, only that section is returned.",
             "type": "string"
         },
         "acl_categories": [
