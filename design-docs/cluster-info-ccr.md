@@ -99,9 +99,9 @@ Report incoming and outgoing state from their respective sources.
 
 ## Upstream view
 
-- An upstream primary reports zero when it has no connected downstream shards.
-- An upstream shard may feed one shard in each of several downstream clusters.
-- Its primary reports its own live downstream connections as `downstream0`, `downstream1`, and so on.
+- An upstream shard reports zero when it has no connected downstream shards.
+- An upstream shard may feed one shard in different downstream clusters.
+- Upstream primary reports its own live downstream connections as `downstream0`, `downstream1`, and so on.
   Each row identifies the downstream shard and its connected primary.
   A downstream counts once as soon as it has a numbered row, including during full sync.
   The row's `state` uses the `INFO REPLICATION` vocabulary to distinguish synchronization from online streaming.
@@ -137,9 +137,9 @@ downstream1:shard_id=e72c…,node_id=e201…,ip=2001:db8:2::10,port=6379,state=o
 The upstream view also includes the [common fields](#common-fields).
 Calculate byte lag against a compatible source history.
 
-### Upstream primary with no downstreams
+### Upstream with no downstreams
 
-`CLUSTER INFO CCR` returns the CCR section on an upstream primary even before any downstream shard attaches.
+`CLUSTER INFO CCR` returns the CCR section on an upstream even before any downstream shard attaches.
 Like `INFO REPLICATION` on a standalone primary, it reports the source role, replication history, offsets, backlog fields, and a connected receiver count of zero.
 It also reports the local shard ID.
 Numbered downstream entries appear only while receivers are connected.
@@ -205,7 +205,7 @@ connected_downstreams:0
 - Cached topology and the live link can change independently.
 - A local replica reports its cached members and omits `upstream_topology_stale` because the downstream primary runs discovery.
   After promotion, the new primary marks its inherited cache stale until it successfully refreshes the upstream membership.
-- Follow `INFO REPLICATION` for an attached receiver's offsets while connecting, disconnected, or performing a full sync.
+- Same pattern as in `INFO REPLICATION` for an attached receiver's offsets while connecting, disconnected, or performing a full sync.
   Report the current stream's read and applied offsets when available, then fall back to the cached stream's offsets.
   If neither is available, report `1` for both offsets, matching the ordinary replication default.
   Report the replication ID only when it corresponds to the reported stream position.
@@ -297,6 +297,7 @@ upstream_sync_in_progress:0
 Each replication path can use whichever address family is reachable between its peers.
 The reply reports peer addresses and ports as separate fields.
 All node addresses in the CCR examples use IPv6 and port 6379.
+IPv6 and IPv4 can be configured by control plane using `CONFIG SET cluster-announce-client-ipv6` or `ipv4`
 
 ## Troubleshoot a shard pair
 
