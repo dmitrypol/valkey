@@ -273,12 +273,12 @@ Additionally `CLUSTER SHARDREPLICATE` will execute `CLUSTER SHARDCOMPARE` before
 
 ## Implementation and testing
 
-Cross cluster replication logic will be in new `src/cluster_cross_repl.c` and `src/cluster_cross_repl.h` files.
+`CLUSTER SHARDCOMPARE` is implemented in `src/cluster_shardcompare.c` and `src/cluster_shardcompare.h`.
 Changes in other files will be limited to what is needed to integrate the feature.
 
 ### Unit tests
 
-Use GoogleTest in `src/unit/test_cluster_cross_repl.cpp` to test the business logic in `src/cluster_cross_repl.c` directly.
+Use GoogleTest in `src/unit/test_cluster_shardcompare.cpp` to test the business logic in `src/cluster_shardcompare.c` directly.
 For `CLUSTER SHARDCOMPARE`, test command parsing, remote reply handling, shard pairing, and migration planning independently.
 Pass sample `CLUSTER SHARDS` replies directly to the parser and build the local slot map from test data.
 

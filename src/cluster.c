@@ -883,6 +883,8 @@ void clusterCommandHelp(client *c) {
         "SLOT-STATS ORDERBY <metric> [LIMIT <limit>] [ASC|DESC]",
         "    Return an array of slot usage statistics for slots assigned to the current node, sorted by <metric>.",
         "    <metric> is key-count, cpu-usec, network-bytes-in or network-bytes-out (all but key-count need cluster-slot-stats-enabled).",
+        "SHARDCOMPARE <remote-host> <remote-port> [AUTH <remote-user> <remote-password>] [TIMEOUT <milliseconds>]",
+        "    Compare local slot ownership with a remote cluster and recommend local migrations.",
         "SHARDS",
         "    Return information about slot range mappings and the nodes associated with them.",
         NULL};
