@@ -296,3 +296,34 @@ TEST(ShardCompare, ParsesInclusiveSlotRangesAndRejectsMalformedRanges) {
         connFreeFake(fake_conn);
     }
 }
+
+TEST(ShardCompare, ParsesPrimaryIPv6AndBothPortsAfterReplica) {
+    fakeConnection *fake_conn = startTestRequest(false);
+    onShardCompareConnected(&fake_conn->conn);
+    fake_conn->conn.write_handler(&fake_conn->conn);
+    static const char reply[] =
+        "*1\r\n*6\r\n"
+        "$2\r\nid\r\n$40\r\n0123456789012345678901234567890123456789\r\n"
+        "$5\r\nslots\r\n*0\r\n"
+        "$5\r\nnodes\r\n*2\r\n"
+        /* Replica */
+        "*6\r\n"
+        "$4\r\nrole\r\n$7\r\nreplica\r\n"
+        "$2\r\nip\r\n$9\r\n127.0.0.1\r\n"
+        "$4\r\nport\r\n:6380\r\n"
+        /* Primary */
+        "*8\r\n"
+        "$2\r\nip\r\n$11\r\n2001:DB8::1\r\n"
+        "$4\r\nport\r\n:6379\r\n"
+        "$8\r\ntls-port\r\n:6381\r\n"
+        "$4\r\nrole\r\n$6\r\nmaster\r\n";
+    simulateRemoteReply(fake_conn, reply);
+    connFreeFake(fake_conn);
+    ASSERT_EQ(nullptr, completion_error);
+    ASSERT_NE(nullptr, remote_slot_map);
+    shardMapEntry *shard = &remote_slot_map->shards[0];
+    EXPECT_STREQ("2001:DB8::1", shard->primary_ip);
+    EXPECT_EQ(6379, shard->primary_port);
+    EXPECT_EQ(6381, shard->primary_tls_port);
+    freeShardSlotMap(remote_slot_map);
+}

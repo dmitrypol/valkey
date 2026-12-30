@@ -26,7 +26,12 @@ shards with no slots. Replica counts do not affect the comparison.
   `source_local_shard_id` and `target_local_shard_id`. Ranges are sorted by source,
   target and numeric start slot.
 
-Each pair contains `local_shard_id` and `remote_shard_id`. Identical slot sets pair
-first. Remaining pairs are chosen by greatest shared slot count, breaking ties by
-local ID and then remote ID. Pairs are returned in local ID order. Check that
-nodes agree on the layout before acting on a recommendation.
+Each pair contains `local_shard_id`, `remote_shard_id` and a `remote_primary_endpoint` map, including pairs with no slots.
+The map contains the primary's advertised `ip` string and an integer `port` selected for the TCP or TLS comparison connection.
+After `MATCH`, the control plane passes `ip` and `port` from `remote_primary_endpoint` to `CLUSTER SHARDREPLICATE` on the paired local primary.
+`CLUSTER SHARDREPLICATE` verifies that the endpoint is the primary of the paired remote shard before attaching.
+
+Identical slot sets pair first.
+Remaining pairs are chosen by greatest shared slot count, breaking ties by local ID and then remote ID.
+Pairs are returned in local ID order.
+Check that nodes agree on the layout before acting on a recommendation.

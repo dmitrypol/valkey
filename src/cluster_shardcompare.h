@@ -17,6 +17,9 @@ typedef struct shardCompareRequest shardCompareRequest;
 typedef struct shardMapEntry {
     char id[CLUSTER_NAMELEN];
     int slot_count;
+    char primary_ip[NET_IP_STR_LEN];
+    int primary_port;
+    int primary_tls_port;
     struct shardMapEntry *partner;
 } shardMapEntry;
 

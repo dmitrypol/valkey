@@ -135,6 +135,11 @@ These examples show how `valkey-cli` displays validation errors.
 | `SHARD_COUNT_MISMATCH` | The two clusters have different numbers of shards. |
 | `SLOT_MISMATCH` | The shard counts match, but the assignment of slots to shards differs. |
 
+Each pair includes a `remote_primary_endpoint` map, even for zero-slot shards.
+Its `ip` field contains the primary's advertised IP string, and its integer `port` field comes from `port` for TCP or `tls-port` for TLS.
+Identify the primary by role in the same `CLUSTER SHARDS` reply.
+After `MATCH`, the control plane passes `ip` and `port` from `remote_primary_endpoint` to `CLUSTER SHARDREPLICATE` on the paired local primary.
+
 The examples show the proposed replies as displayed by `valkey-cli -3` but command will also support RESP2.
 The examples use readable labels padded with zeros to the 40-character width of a Valkey shard ID.
 Each pair shares a letter, as in `local-A` and `remote-A`.
@@ -153,10 +158,19 @@ The control plane confirms the match across multiple nodes before enabling CCR.
 3# "shard_pairs" =>
    1) 1# "local_shard_id" => "local-A000000000000000000000000000000000"
       2# "remote_shard_id" => "remote-A00000000000000000000000000000000"
+      3# "remote_primary_endpoint" =>
+         1# "ip" => "2001:db8::20"
+         2# "port" => (integer) 6379
    2) 1# "local_shard_id" => "local-B000000000000000000000000000000000"
       2# "remote_shard_id" => "remote-B00000000000000000000000000000000"
+      3# "remote_primary_endpoint" =>
+         1# "ip" => "2001:db8::21"
+         2# "port" => (integer) 6379
    3) 1# "local_shard_id" => "local-C000000000000000000000000000000000"
       2# "remote_shard_id" => "remote-C00000000000000000000000000000000"
+      3# "remote_primary_endpoint" =>
+         1# "ip" => "2001:db8::22"
+         2# "port" => (integer) 6379
 4# "mismatched_slot_count" => (integer) 0
 5# "recommended_slot_migrations" => (empty array)
 ```
@@ -198,10 +212,19 @@ Sort `recommended_slot_migrations` by source shard ID, then target shard ID, the
 3# "shard_pairs" =>
    1) 1# "local_shard_id" => "local-A000000000000000000000000000000000"
       2# "remote_shard_id" => "remote-A00000000000000000000000000000000"
+      3# "remote_primary_endpoint" =>
+         1# "ip" => "2001:db8::20"
+         2# "port" => (integer) 6379
    2) 1# "local_shard_id" => "local-B000000000000000000000000000000000"
       2# "remote_shard_id" => "remote-B00000000000000000000000000000000"
+      3# "remote_primary_endpoint" =>
+         1# "ip" => "2001:db8::21"
+         2# "port" => (integer) 6379
    3) 1# "local_shard_id" => "local-C000000000000000000000000000000000"
       2# "remote_shard_id" => "remote-C00000000000000000000000000000000"
+      3# "remote_primary_endpoint" =>
+         1# "ip" => "2001:db8::22"
+         2# "port" => (integer) 6379
 4# "mismatched_slot_count" => (integer) 12
 5# "recommended_slot_migrations" =>
    1) 1# "start_slot" => (integer) 8192

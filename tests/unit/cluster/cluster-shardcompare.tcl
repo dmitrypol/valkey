@@ -1,3 +1,21 @@
+proc assert_shardcompare_pairs {result} {
+    set pairs [dict get $result shard_pairs]
+    assert_equal 2 [llength $pairs]
+    set ids {}
+    foreach pair $pairs {
+        set id [dict get $pair local_shard_id]
+        lappend ids $id
+        set ref [expr {$id eq [R 2 cluster myshardid] ? 0 : 1}]
+        assert_equal [R $ref cluster myshardid] [dict get $pair remote_shard_id]
+        assert_equal {local_shard_id remote_shard_id remote_primary_endpoint} [dict keys $pair]
+        set endpoint [dict get $pair remote_primary_endpoint]
+        assert_equal {ip port} [dict keys $endpoint]
+        assert_equal [srv -$ref host] [dict get $endpoint ip]
+        assert_equal [srv -$ref port] [dict get $endpoint port]
+    }
+    assert_equal [lsort [list [R 2 cluster myshardid] [R 3 cluster myshardid]]] $ids
+}
+
 # R 2 and R 3 form the local cluster. Build a separate reference cluster
 # explicitly because start_cluster checks convergence across all servers.
 start_cluster 2 0 {tags {cluster network external:skip}} {
@@ -28,8 +46,14 @@ start_cluster 2 0 {tags {cluster network external:skip}} {
                 [CI 1 cluster_slots_assigned] == 16384 &&
                 [R 0 cluster slots] eq [R 1 cluster slots]
             } else {fail "Reference cluster did not converge"}
-            set result [R 2 cluster shardcompare $host $port]
-            assert_equal SLOT_MISMATCH [dict get $result status]
+            foreach proto {2 3} {
+                set rc [valkey_client_by_addr [srv -2 host] [srv -2 port]]
+                test_defer [list $rc close]
+                $rc hello $proto
+                set result [$rc cluster shardcompare $host $port]
+                assert_equal SLOT_MISMATCH [dict get $result status]
+                assert_shardcompare_pairs $result
+            }
             assert_equal 2 [dict get $result mismatched_slot_count]
             set slot_ranges [dict get $result recommended_slot_migrations]
             assert_equal 1 [llength $slot_ranges]
@@ -59,16 +83,7 @@ start_cluster 2 0 {tags {cluster network external:skip}} {
                 assert_equal MATCH [dict get $result status]
                 assert_equal 0 [dict get $result mismatched_slot_count]
                 assert_equal {} [dict get $result recommended_slot_migrations]
-                set pairs [dict get $result shard_pairs]
-                assert_equal 2 [llength $pairs]
-                set ids {}
-                foreach pair $pairs {
-                    set id [dict get $pair local_shard_id]
-                    lappend ids $id
-                    set ref [expr {$id eq [R 2 cluster myshardid] ? 0 : 1}]
-                    assert_equal [R $ref cluster myshardid] [dict get $pair remote_shard_id]
-                }
-                assert_equal [lsort [list [R 2 cluster myshardid] [R 3 cluster myshardid]]] $ids
+                assert_shardcompare_pairs $result
             }
         }
 

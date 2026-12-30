@@ -293,13 +293,32 @@ static const char *parseShardEntry(valkeyReply *entry, shardSlotMap *map, int sh
     }
     if (!id || id->type != VALKEY_REPLY_STRING || id->len != CLUSTER_NAMELEN ||
         strspn(id->str, "0123456789abcdef") != CLUSTER_NAMELEN) return "invalid shard ID";
-    memcpy(map->shards[shard_index].id, id->str, CLUSTER_NAMELEN);
+    shardMapEntry *shard = &map->shards[shard_index];
+    memcpy(shard->id, id->str, CLUSTER_NAMELEN);
     if (!nodes || nodes->type != VALKEY_REPLY_ARRAY || !nodes->elements) return "invalid nodes array";
     for (size_t i = 0; i < nodes->elements; i++) {
         valkeyReply *node = nodes->element[i];
         if (node->type != VALKEY_REPLY_ARRAY || node->elements % 2) return "invalid node map";
-        for (size_t j = 0; j < node->elements; j += 2)
-            if (node->element[j]->type != VALKEY_REPLY_STRING) return "invalid node field";
+        bool primary = false;
+        const char *ip = "";
+        int port = 0, tls_port = 0;
+        for (size_t j = 0; j < node->elements; j += 2) {
+            valkeyReply *key = node->element[j], *value = node->element[j + 1];
+            if (key->type != VALKEY_REPLY_STRING) return "invalid node field";
+            if (matchesReplyField(key, "role") && value->type == VALKEY_REPLY_STRING)
+                primary = matchesReplyField(value, "master") || matchesReplyField(value, "primary");
+            else if (matchesReplyField(key, "ip") && value->type == VALKEY_REPLY_STRING)
+                ip = value->str;
+            else if (matchesReplyField(key, "port") && value->type == VALKEY_REPLY_INTEGER)
+                port = value->integer;
+            else if (matchesReplyField(key, "tls-port") && value->type == VALKEY_REPLY_INTEGER)
+                tls_port = value->integer;
+        }
+        if (primary) {
+            valkey_strlcpy(shard->primary_ip, ip, sizeof(shard->primary_ip));
+            shard->primary_port = port;
+            shard->primary_tls_port = tls_port;
+        }
     }
     if (!slots || slots->type != VALKEY_REPLY_ARRAY || slots->elements % 2) return "expected slot range pairs";
     for (size_t i = 0; i < slots->elements; i += 2) {
@@ -358,6 +377,10 @@ static void replyWithShardId(client *c, const char *field, shardMapEntry *shard)
     addReplyBulkCBuffer(c, shard->id, CLUSTER_NAMELEN);
 }
 
+static int shardPrimaryPort(const shardMapEntry *shard, bool is_remote_conn_tls) {
+    return is_remote_conn_tls ? shard->primary_tls_port : shard->primary_port;
+}
+
 static void replyWithShardComparison(client *c, shardSlotMap *local, shardSlotMap *remote, slotMigrationPlan *plan) {
     bool shard_counts_equal = local->shard_count == remote->shard_count;
     addReplyMapLen(c, shard_counts_equal ? 5 : 2);
@@ -371,13 +394,21 @@ static void replyWithShardComparison(client *c, shardSlotMap *local, shardSlotMa
     addReplyBulkCString(c, "remote");
     addReplyLongLong(c, remote->shard_count);
     if (!shard_counts_equal) return;
+    bool is_remote_conn_tls = connIsTLS(c->bstate->shard_request->remote_conn);
     addReplyBulkCString(c, "shard_pairs");
     addReplyArrayLen(c, local->shard_count);
     for (int i = 0; i < local->shard_count; i++) {
         shardMapEntry *local_shard = local->ordered[i];
-        addReplyMapLen(c, 2);
+        shardMapEntry *partner = local_shard->partner;
+        addReplyMapLen(c, 3);
         replyWithShardId(c, "local_shard_id", local_shard);
-        replyWithShardId(c, "remote_shard_id", local_shard->partner);
+        replyWithShardId(c, "remote_shard_id", partner);
+        addReplyBulkCString(c, "remote_primary_endpoint");
+        addReplyMapLen(c, 2);
+        addReplyBulkCString(c, "ip");
+        addReplyBulkCString(c, partner->primary_ip);
+        addReplyBulkCString(c, "port");
+        addReplyLongLong(c, shardPrimaryPort(partner, is_remote_conn_tls));
     }
     addReplyBulkCString(c, "mismatched_slot_count");
     addReplyLongLong(c, countMismatchedSlots(plan));
