@@ -4533,7 +4533,10 @@ void commandProcessed(client *c) {
             if (c->slot_migration_job) {
                 /* What was applied ends with a command (or EXEC), so the db
                  * of the client is the one the proxied stream ends in. */
-                replicationFeedStreamFromSlotImport(c->repl_data->repl_applied_dbid, c->db->id, stream, applied);
+                /* Consume upstream CCR control records at the normal byte
+                 * boundary. Only our local handoff can finish this import. */
+                if (!clusterConsumeCcrControlRecord(c->slot_migration_job))
+                    replicationFeedStreamFromSlotImport(c->repl_data->repl_applied_dbid, c->db->id, stream, applied);
                 c->repl_data->repl_applied_dbid = c->db->id;
             } else {
                 replicationFeedStreamFromPrimaryStream(stream, applied);
