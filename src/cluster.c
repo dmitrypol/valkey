@@ -862,8 +862,8 @@ void clusterCommandHelp(client *c) {
         "    Return the number of keys in <slot>.",
         "GETKEYSINSLOT <slot> <count>",
         "    Return key names stored by current node in a slot.",
-        "INFO",
-        "    Return information about the cluster.",
+        "INFO [CCR]",
+        "    Return information about the cluster, or just the cross-cluster replication section.",
         "KEYSLOT <key>",
         "    Return the hash slot for <key>.",
         "MYID",
@@ -921,10 +921,16 @@ void clusterCommand(client *c) {
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "shards") && c->argc == 2) {
         /* CLUSTER SHARDS */
         clusterCommandShards(c);
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "info") && c->argc == 2) {
-        /* CLUSTER INFO */
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "info")) {
+        /* CLUSTER INFO [CCR] */
+        if (c->argc != 2 && (c->argc != 3 || strcasecmp(objectGetVal(c->argv[2]), "ccr"))) {
+            addReplySubcommandSyntaxError(c);
+            return;
+        }
 
-        sds info = genClusterInfoString(sdsempty());
+        sds info = sdsempty();
+        if (c->argc == 2) info = sdscat(genClusterInfoString(info), "\r\n");
+        info = genClusterCcrInfoString(info);
 
         /* Produce the reply protocol. */
         addReplyVerbatim(c, info, sdslen(info), "txt");
