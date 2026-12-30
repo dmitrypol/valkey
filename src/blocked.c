@@ -69,6 +69,7 @@
 #include "latency.h"
 #include "monotonic.h"
 #include "cluster_slot_stats.h"
+#include "cluster_shardreplicate.h"
 #include "module.h"
 
 /* forward declarations */
@@ -235,6 +236,9 @@ void unblockClient(client *c, int queue_for_reprocessing) {
     case BLOCKED_STREAM:
         unblockClientWaitingData(c);
         break;
+    case BLOCKED_SHARDREPLICATE:
+        clusterShardReplicateCleanup(c);
+        break;
     case BLOCKED_WAIT:
         unblockClientWaitingReplicas(c);
         break;
@@ -297,6 +301,7 @@ int blockedClientMayTimeout(client *c) {
     if (c->bstate->btype == BLOCKED_LIST ||
         c->bstate->btype == BLOCKED_ZSET ||
         c->bstate->btype == BLOCKED_STREAM ||
+        c->bstate->btype == BLOCKED_SHARDREPLICATE ||
         c->bstate->btype == BLOCKED_WAIT) {
         return 1;
     }
@@ -314,6 +319,9 @@ void replyToBlockedClientTimedOut(client *c) {
         addReplyNullArray(c);
         replyBlockingAfterTimeoutReply(c);
         updateStatsOnUnblock(c, 0, 0, 0);
+    } else if (c->bstate->btype == BLOCKED_SHARDREPLICATE) {
+        addReplyError(c, "Timed out validating CLUSTER SHARDREPLICATE");
+        updateStatsOnUnblock(c, 0, 0, ERROR_COMMAND_FAILED);
     } else if (c->bstate->btype == BLOCKED_WAIT) {
         if (c->cmd->proc == waitCommand) {
             addReplyLongLong(c, replicationCountAcksByOffset(c->bstate->reploffset));

@@ -36,6 +36,7 @@
 #include "quicklist.h"
 #include "fpconv_dtoa.h"
 #include "cluster.h"
+#include "cluster_shardreplicate.h"
 #include "threads_mngr.h"
 #include "io_threads.h"
 #include "sds.h"
@@ -412,6 +413,8 @@ void debugCommand(client *c) {
             "    Server will sleep before flushing the AOF, this is used for testing.",
             "ASSERT",
             "    Crash by assertion failed.",
+            "SHARDREPLICATE SET upstream|downstream|conflict | CLEAR",
+            "    Set a node-local test CCR role or clear it when detached.",
             "CHANGE-REPL-ID",
             "    Change the replication IDs of the instance.",
             "    Dangerous: should be used only for testing the replication subsystem.",
@@ -1068,6 +1071,8 @@ void debugCommand(client *c) {
             addReplyError(c, "The value stored at the specified key is not "
                              "represented using an hash table");
         }
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "shardreplicate")) {
+        clusterDebugShardReplicate(c);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "change-repl-id") && c->argc == 2) {
         serverLog(LL_NOTICE, "Changing replication IDs after receiving DEBUG change-repl-id");
         changeReplicationId();
