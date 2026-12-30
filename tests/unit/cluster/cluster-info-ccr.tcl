@@ -29,6 +29,7 @@ start_cluster 1 1 {tags {external:skip cluster}} {
                 assert {$section_start >= 0}
                 assert_equal $ccr [string range $info [expr {$section_start + 4}] end]
                 assert_equal upstream [getInfoProperty $ccr role]
+                assert_equal {} [getInfoProperty $ccr upstream_topology_age_seconds]
                 assert_equal $shard_id [getInfoProperty $ccr local_shard_id]
                 assert_equal 0 [getInfoProperty $ccr connected_downstreams]
                 assert {![regexp -line {^downstream[0-9]+:} $ccr]}
@@ -76,7 +77,7 @@ start_cluster 1 1 {tags {external:skip cluster}} {
         assert_equal downstream [getInfoProperty $live role]
         assert_equal 0 [getInfoProperty $live connected_downstreams]
         assert_equal up [getInfoProperty $live upstream_link_status]
-        assert_equal 0 [getInfoProperty $live upstream_topology_stale]
+        assert_equal 0 [getInfoProperty $live upstream_topology_age_seconds]
         assert_equal 2 [getInfoProperty $live upstream_node_count]
         set upstream_primary [getInfoProperty $live upstream_source_node_id]
         assert_equal 40 [string length $upstream_primary]
@@ -95,7 +96,7 @@ start_cluster 1 1 {tags {external:skip cluster}} {
         assert_equal down [getInfoProperty $down upstream_link_status]
         assert_equal 3 [getInfoProperty $down upstream_link_down_since_seconds]
         assert_equal {} [getInfoProperty $down upstream_source_node_id]
-        assert_equal 1 [getInfoProperty $down upstream_topology_stale]
+        assert_equal 12 [getInfoProperty $down upstream_topology_age_seconds]
         foreach field {upstream_replid downstream_read_repl_offset downstream_applied_repl_offset} {
             assert_equal [getInfoProperty $live $field] [getInfoProperty $down $field]
         }
@@ -107,6 +108,7 @@ start_cluster 1 1 {tags {external:skip cluster}} {
     test "CCR full sync shows transfer progress separately from stream offsets" {
         test_defer {R 0 DEBUG CCR-INFO CLEAR}
         set sync [ccr_scenario 0 downstream-syncing]
+        assert_equal -1 [getInfoProperty $sync upstream_topology_age_seconds]
         assert_equal down [getInfoProperty $sync upstream_link_status]
         assert_equal {} [getInfoProperty $sync upstream_source_node_id]
         assert_equal 1 [getInfoProperty $sync upstream_sync_in_progress]

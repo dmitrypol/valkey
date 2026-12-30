@@ -180,7 +180,7 @@ downstream_read_repl_offset:9180
 downstream_applied_repl_offset:9100
 last_successful_sync_duration_ms:1240
 upstream_sync_in_progress:0
-upstream_topology_stale:0
+upstream_topology_age_seconds:0
 upstream_node_count:2
 upstream_node0:node_id=a010…,role=primary,ip=2001:db8::10,port=6379
 upstream_node1:node_id=a011…,role=replica,ip=2001:db8::11,port=6379
@@ -192,7 +192,7 @@ connected_downstreams:0
 | `upstream_shard_id` | The one configured upstream shard, visible while attached even if the stream is down. |
 | `upstream_node_count` | Number of known upstream members, including zero when the cache is empty. |
 | `upstream_nodeN` | Cached member's node ID, last known role, address and port. |
-| `upstream_topology_stale` | The downstream primary's view of cache freshness: `1` if the cache is stale, or `0` otherwise. |
+| `upstream_topology_age_seconds` | Whole seconds since the downstream primary last verified the upstream topology, or `-1` if it has not yet verified it. |
 | `upstream_link_status` | `up` when the CCR receiver is connected and streaming, or `down` otherwise. |
 | `upstream_source_node_id` | ID of the connected upstream source while the link is up. |
 | `upstream_link_down_since_seconds` | Seconds since the link went down, or `-1` if unknown. |
@@ -203,8 +203,10 @@ connected_downstreams:0
 
 - Number cached members from zero in each reply and use node IDs to correlate them between replies.
 - Cached topology and the live link can change independently.
-- A local replica reports its cached members and omits `upstream_topology_stale` because the downstream primary runs discovery.
-  After promotion, the new primary marks its inherited cache stale until it successfully refreshes the upstream membership.
+- A local replica reports its cached members and omits `upstream_topology_age_seconds` because only the downstream primary runs discovery.
+  After attachment, restart, or promotion, the primary reports `-1` until its first successful topology verification.
+  A successful refresh resets the age to zero even when membership is unchanged.
+  A failed refresh leaves the last successful verification time unchanged.
 - Same pattern as in `INFO REPLICATION` for an attached receiver's offsets while connecting, disconnected, or performing a full sync.
   Report the current stream's read and applied offsets when available, then fall back to the cached stream's offsets.
   If neither is available, report `1` for both offsets, matching the ordinary replication default.
@@ -238,7 +240,7 @@ The upstream reply lists live connections only.
 The control plane can compare those rows with its intended downstream shard pairs to identify missing connections.
 
 The downstream reports how long the link has been down and uses its cached stream offsets when available.
-In this example the link has been down for three seconds and a topology refresh has marked the cached membership stale.
+In this example the link has been down for three seconds and the last successful topology refresh was twelve seconds ago.
 
 ```text
 # CCR
@@ -252,7 +254,7 @@ downstream_read_repl_offset:9180
 downstream_applied_repl_offset:9100
 last_successful_sync_duration_ms:1240
 upstream_sync_in_progress:0
-upstream_topology_stale:1
+upstream_topology_age_seconds:12
 upstream_node_count:2
 upstream_node0:node_id=a010…,role=primary,ip=2001:db8::10,port=6379
 upstream_node1:node_id=a011…,role=replica,ip=2001:db8::11,port=6379
@@ -270,7 +272,7 @@ The upstream shard ID stays the same across the reconnect.
 The source node ID can change if the upstream shard elected a new primary.
 The upstream can assign the receiver a different numbered position, so match the row by shard ID.
 The downstream drops `upstream_link_down_since_seconds` when streaming resumes.
-Cached topology staleness continues to reflect discovery state.
+Reconnecting the stream alone does not reset `upstream_topology_age_seconds`.
 
 If the downstream needs a full sync after reconnecting, it reports sync progress during snapshot transfer.
 The resumed streaming view appears once the stream is active.
@@ -349,7 +351,7 @@ Check the replies as attachments and connections change.
 | Downstream with an upstream primary and replicas | One upstream shard ID and one numbered entry per cached member. |
 | Live upstream source | The live source ID, if present, is the node supplying the stream. |
 | Link down and cached membership retained | The downstream keeps `upstream_shard_id`, reports `upstream_link_status:down`, and omits the live source node ID. |
-| Topology staleness | The primary reports freshness, the replica omits the flag, and a promoted replica reports its inherited cache as stale until refresh succeeds. |
+| `upstream_topology_age_seconds` | The downstream primary reports elapsed seconds, a local replica omits the field, and a promoted replica reports `-1` until it verifies the topology. |
 | Numbered entries | Each list starts at zero, and assertions match peers by shard or node ID across replies. |
 | Offsets while disconnected | The attached receiver reports cached read and applied offsets, or the ordinary replication defaults when the cache is unavailable. |
 | Local replica queried or promoted | The replica reports its own saved state and zero connected downstreams before promotion. |
@@ -378,8 +380,8 @@ The fixture leaves cluster membership and replication connections alone.
 | `upstream-two-downstreams` | Two connected downstream primaries with distinct shard IDs, replication offsets, and acknowledgment ages. |
 | `upstream-one-downstream` | The same source history with just one connected downstream, so Tcl can verify that a row and the count disappear. |
 | `downstream-streaming` | A saved upstream shard with a cached primary and replica, a live source ID, and read and applied offsets. |
-| `downstream-disconnected` | The same attachment and cached peers, with the link down and a retained applied offset. |
-| `downstream-syncing` | The same attachment during a full sync, with transfer progress. |
+| `downstream-disconnected` | The link has been down for three seconds, the topology was verified twelve seconds ago, and the applied offset is retained. |
+| `downstream-syncing` | A full sync with transfer progress and `upstream_topology_age_seconds` set to `-1` until verification. |
 | `downstream-unattached` | A downstream role with no upstream attachment or live CCR fields. |
 
 Tcl starts real cluster nodes and tests the default reply before setting a fixture.

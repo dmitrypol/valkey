@@ -38,7 +38,7 @@ typedef struct {
     const char *shard_id;
     const ccrUpstreamNode *nodes;
     int node_count;
-    bool stale;
+    long long upstream_topology_age_seconds; /* -1 until this primary verifies the upstream topology. */
     const char *upstream_primary_id;
     long long down_since_seconds;
     const char *replid;
@@ -102,6 +102,7 @@ void clusterDebugCcrInfo(client *c) {
         .shard_id = shard_id,
         .nodes = nodes,
         .node_count = 2,
+        .upstream_topology_age_seconds = 0,
         .upstream_primary_id = primary_id,
         .replid = replid,
         .read_offset = 9180,
@@ -111,7 +112,7 @@ void clusterDebugCcrInfo(client *c) {
         .shard_id = shard_id,
         .nodes = nodes,
         .node_count = 2,
-        .stale = true,
+        .upstream_topology_age_seconds = 12,
         .down_since_seconds = 3,
         .replid = replid,
         .read_offset = 9180,
@@ -121,6 +122,7 @@ void clusterDebugCcrInfo(client *c) {
         .shard_id = shard_id,
         .nodes = nodes,
         .node_count = 2,
+        .upstream_topology_age_seconds = -1,
         .down_since_seconds = -1,
         .last_sync_ms = -1,
         .syncing = true,
@@ -197,7 +199,7 @@ static sds appendCcrDownstreamInfo(sds info, const ccrDownstreamInfo *downstream
                                 downstream->total_bytes, downstream->read_bytes, downstream->total_bytes - downstream->read_bytes,
                                 perc, downstream->last_io_seconds_ago);
         }
-        info = sdscatprintf(info, "upstream_topology_stale:%d\r\n", downstream->stale);
+        info = sdscatprintf(info, "upstream_topology_age_seconds:%lld\r\n", downstream->upstream_topology_age_seconds);
     }
     info = sdscatprintf(info, "upstream_node_count:%d\r\n", downstream->node_count);
     for (int i = 0; i < downstream->node_count; i++) {
