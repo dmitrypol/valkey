@@ -37,6 +37,7 @@
 #include "connection.h"
 #include "monotonic.h"
 #include "cluster.h"
+#include "cluster_shardreplicate.h"
 #include "cluster_slot_stats.h"
 #include "cluster_migrateslots.h"
 #include "commandlog.h"
@@ -1385,7 +1386,7 @@ void databasesCron(void) {
     /* Expire keys by random sampling. Not required for replicas
      * as primary will synthesize DELs for us. */
     if (server.active_expire_enabled) {
-        if (!iAmPrimary()) {
+        if (!iAmPrimary() || clusterShardAttachment()) {
             expireReplicaKeys();
         } else {
             if (!server.import_mode) {
@@ -2041,7 +2042,7 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
     /* Run a fast expire cycle (the called function will return
      * ASAP if a fast cycle is not needed). */
     ustime_t expire_cycle_time = 0;
-    if (server.active_expire_enabled && !server.import_mode && iAmPrimary()) {
+    if (server.active_expire_enabled && !server.import_mode && iAmPrimary() && !clusterShardAttachment()) {
         expire_cycle_time = activeExpireCycle(ACTIVE_EXPIRE_CYCLE_FAST);
     }
 
@@ -5080,7 +5081,8 @@ int processCommand(client *c) {
 
     /* Don't accept write commands if this is a read only replica. But
      * accept write commands if this is our primary. */
-    if (server.primary_host && server.repl_replica_ro && !obey_client && is_write_command) {
+    if (!obey_client && is_write_command &&
+        ((server.primary_host && server.repl_replica_ro) || clusterShardReplicationDownstream())) {
         rejectCommand(c, shared.roreplicaerr, 1);
         return C_OK;
     }
@@ -7115,8 +7117,8 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
         info = sdscatprintf(info,
                             "# Replication\r\n"
                             "role:%s\r\n",
-                            server.primary_host == NULL ? "master" : "slave");
-        if (server.primary_host) {
+                            server.primary_host && !clusterShardAttachment() ? "slave" : "master");
+        if (server.primary_host && !clusterShardAttachment()) {
             long long replica_repl_offset = 1;
             long long replica_read_repl_offset = 1;
 

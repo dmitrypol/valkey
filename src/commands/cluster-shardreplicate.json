@@ -1,0 +1,67 @@
+{
+    "SHARDREPLICATE": {
+        "summary": "Attaches a downstream shard primary to an upstream shard or stops cross-cluster replication.",
+        "complexity": "O(N) to validate N upstream nodes. O(1) to detach.",
+        "group": "cluster",
+        "since": "9.2.2",
+        "arity": 4,
+        "container": "CLUSTER",
+        "function": "clusterCommand",
+        "command_flags": [
+            "NO_ASYNC_LOADING",
+            "ADMIN",
+            "STALE",
+            "NOSCRIPT",
+            "NO_MULTI",
+            "BLOCKING"
+        ],
+        "acl_categories": [
+            "ADMIN",
+            "BLOCKING",
+            "DANGEROUS",
+            "SLOW"
+        ],
+        "arguments": [
+            {
+                "name": "source",
+                "type": "oneof",
+                "arguments": [
+                    {
+                        "name": "endpoint",
+                        "type": "block",
+                        "arguments": [
+                            {
+                                "name": "upstream-ip",
+                                "type": "string"
+                            },
+                            {
+                                "name": "upstream-port",
+                                "type": "integer"
+                            }
+                        ]
+                    },
+                    {
+                        "name": "no-one",
+                        "type": "block",
+                        "arguments": [
+                            {
+                                "name": "no",
+                                "type": "pure-token",
+                                "token": "NO"
+                            },
+                            {
+                                "name": "one",
+                                "type": "pure-token",
+                                "token": "ONE"
+                            }
+                        ]
+                    }
+                ]
+            }
+        ],
+        "reply_schema": {
+            "const": "OK",
+            "description": "Replication startup was accepted, the shard detached, or the requested state already held."
+        }
+    }
+}

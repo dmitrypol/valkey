@@ -29,6 +29,7 @@
 
 #include "server.h"
 #include "cluster.h"
+#include "cluster_shardreplicate.h"
 #include "cluster_slot_stats.h"
 #include "cluster_migrateslots.h"
 #include "script.h"
@@ -4537,6 +4538,7 @@ void commandProcessed(client *c) {
                 c->repl_data->repl_applied_dbid = c->db->id;
             } else {
                 replicationFeedStreamFromPrimaryStream(stream, applied);
+                if (clusterShardAttachment()) clusterShardRecordApplied(c);
             }
             c->repl_data->repl_applied += applied;
         }
@@ -6642,7 +6644,7 @@ void helloCommand(client *c) {
 
     if (!server.sentinel_mode) {
         addReplyBulkCString(c, "role");
-        addReplyBulkCString(c, server.primary_host ? "replica" : "master");
+        addReplyBulkCString(c, server.primary_host && !clusterShardAttachment() ? "replica" : "master");
     }
 
     addReplyBulkCString(c, "modules");

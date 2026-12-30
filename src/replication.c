@@ -36,6 +36,7 @@
 #include "server.h"
 #include "sds.h"
 #include "cluster.h"
+#include "cluster_shardreplicate.h"
 #include "cluster_slot_stats.h"
 #include "bio.h"
 #include "functions.h"
@@ -3000,7 +3001,14 @@ static void replicaSetupAfterRdbLoad(int disk_based_sync) {
         /* After a full resynchronization we use the replication ID and
          * offset of the primary. The secondary ID / offset are cleared since
          * we are starting a new history. */
-        memcpy(server.replid, server.primary->repl_data->replid, sizeof(server.replid));
+        if (clusterShardAttachment()) {
+            /* The snapshot replaces our local history, but its source ID belongs
+             * only to the upstream client used for subsequent PSYNC requests. */
+            changeReplicationId();
+            clusterShardRecordApplied(server.primary);
+        } else {
+            memcpy(server.replid, server.primary->repl_data->replid, sizeof(server.replid));
+        }
         server.primary_repl_offset = server.primary->repl_data->reploff;
     } else if (server.repl_rdb_channel_state == REPL_DUAL_CHANNEL_RDB_LOADED) {
         memcpy(server.replid, server.repl_provisional_primary.replid, sizeof(server.replid));
@@ -4420,12 +4428,13 @@ int replicaProcessPsyncReply(connection *conn) {
                 serverLog(LL_NOTICE, "Primary replication ID changed to %s", new);
 
                 /* Set the old ID as our ID2, up to the current offset+1. */
-                memcpy(server.replid2, server.cached_primary->repl_data->replid, sizeof(server.replid2));
-                server.second_replid_offset = server.primary_repl_offset + 1;
+                if (!clusterShardAttachment()) {
+                    memcpy(server.replid2, server.cached_primary->repl_data->replid, sizeof(server.replid2));
+                    server.second_replid_offset = server.primary_repl_offset + 1;
+                    memcpy(server.replid, new, sizeof(server.replid));
+                }
 
-                /* Update the cached primary ID and our own primary ID to the
-                 * new one. */
-                memcpy(server.replid, new, sizeof(server.replid));
+                /* Keep the ID used for the next upstream PSYNC. */
                 memcpy(server.cached_primary->repl_data->replid, new, sizeof(server.replid));
 
                 /* Disconnect all the sub-replicas: they need to be notified. */
@@ -4436,6 +4445,7 @@ int replicaProcessPsyncReply(connection *conn) {
         /* Set up the replication to continue. */
         sdsfree(reply);
         replicationResurrectCachedPrimary(conn);
+        if (clusterShardAttachment()) clusterShardRecordApplied(server.primary);
 
         /* If this instance was restarted and we read the metadata to
          * PSYNC from the persistence file, our replication backlog could
@@ -4692,7 +4702,7 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
         lens[argc] = strlen(REPLICA_CAPA_INBAND_REPL_STR);
         argc++;
     }
-    if (server.dual_channel_replication) {
+    if (server.dual_channel_replication && !clusterShardAttachment()) {
         argv[argc] = "capa";
         lens[argc] = strlen("capa");
         argc++;
@@ -4713,9 +4723,18 @@ int syncWithPrimaryHandleSendHandshakeState(connection *conn) {
 
     /* Inform the primary of our (replica) node name. */
     if (server.cluster_enabled) {
-        char *argv[] = {"REPLCONF", "SET-CLUSTER-NODE-ID", server.cluster->myself->name};
-        size_t lens[] = {strlen(argv[0]), strlen(argv[1]), CLUSTER_NAMELEN};
-        err = sendCommandArgv(conn, 3, argv, lens);
+        const shardReplicationAttachment *source = clusterShardAttachment();
+        if (source) {
+            /* Pin every connection, including automatic reconnects, to the
+             * previously validated upstream shard before requesting PSYNC. */
+            char *argv[] = {"DEBUG", "SHARDREPLICATE", "VERIFY", (char *)source->shard_id};
+            size_t lens[] = {5, 14, 6, CLUSTER_NAMELEN};
+            err = sendCommandArgv(conn, 4, argv, lens);
+        } else {
+            char *argv[] = {"REPLCONF", "SET-CLUSTER-NODE-ID", server.cluster->myself->name};
+            size_t lens[] = {strlen(argv[0]), strlen(argv[1]), CLUSTER_NAMELEN};
+            err = sendCommandArgv(conn, 3, argv, lens);
+        }
         if (err) goto err;
     }
 
@@ -4805,6 +4824,11 @@ int syncWithPrimaryHandleReceiveVersionReplyState(connection *conn) {
 int syncWithPrimaryHandleReceiveNodeIDReplyState(connection *conn) {
     sds err = receiveSynchronousResponse(conn);
     if (err == NULL) return C_ERR;
+    if (clusterShardAttachment()) {
+        int result = !strcmp(err, "+OK") ? C_OK : C_ERR;
+        sdsfree(err);
+        return result;
+    }
     /* Ignore the error if any, we don't care if it failed, it is best effort. */
     if (err[0] == '-') {
         serverLog(LL_NOTICE,
@@ -5050,6 +5074,12 @@ void syncWithPrimary(connection *conn) {
     psync_result = replicaProcessPsyncReply(conn);
     if (psync_result == PSYNC_WAIT_REPLY) return; /* Try again later... */
 
+    if (clusterShardAttachment() && psync_result == PSYNC_FULLRESYNC &&
+        verifyClusterNodeId(server.primary_replid, CONFIG_RUN_ID_SIZE) != C_OK) {
+        syncWithPrimaryHandleError(&conn);
+        return;
+    }
+
     /* Check the status of the planned failover. We expect PSYNC_CONTINUE,
      * but there is nothing technically wrong with a full resync which
      * could happen in edge cases. */
@@ -5067,7 +5097,9 @@ void syncWithPrimary(connection *conn) {
      * from scratch later, so go to the error path. This happens when
      * the server is loading the dataset or is not connected with its
      * primary and so forth. */
-    if (psync_result == PSYNC_TRY_LATER) {
+    /* An attached shard needs a verified PSYNC history. Never downgrade to SYNC. */
+    if (psync_result == PSYNC_TRY_LATER ||
+        (clusterShardAttachment() && psync_result != PSYNC_CONTINUE && psync_result != PSYNC_FULLRESYNC)) {
         syncWithPrimaryHandleError(&conn);
         return;
     }
@@ -5296,8 +5328,28 @@ static bool cachedPrimaryMatchesMyself(void) {
            memcmp(server.cached_primary->repl_data->replid, server.replid, CONFIG_RUN_ID_SIZE) == 0;
 }
 
+/* Use the ordinary replication transport without changing cluster membership,
+ * synthesizing a cached primary from the local ID, or announcing a promotion. */
+int replicationStartShardStream(const char *ip, int port) {
+    serverAssert(!server.primary_host && !server.primary);
+    server.primary_host = sdsnew(ip);
+    server.primary_port = port;
+    if (connectWithPrimary() == C_ERR) {
+        sdsfree(server.primary_host);
+        server.primary_host = NULL;
+        server.primary_port = 0;
+        return C_ERR;
+    }
+    replicationDiscardCachedPrimary();
+    return C_OK;
+}
+
 /* Set replication to the specified primary address and port. */
 void replicationSetPrimary(char *ip, int port, int full_sync_required, bool disconnect_blocked) {
+    if (clusterShardAttachment()) {
+        replicationUnsetPrimary();
+        full_sync_required = 1;
+    }
     int was_primary = server.primary_host == NULL;
 
     sdsfree(server.primary_host);
@@ -5385,6 +5437,28 @@ void replicationUnsetPrimary(void) {
      * replicationHandlePrimaryDisconnection which can attempt to re-connect. */
     sdsfree(server.primary_host);
     server.primary_host = NULL;
+    if (clusterShardAttachment()) {
+        clusterShardReplicationReset();
+        if (server.primary) {
+            client *source = server.primary;
+            waitForClientIO(source);
+            source->flag.primary = 0;
+            server.primary = NULL;
+            server.repl_transfer_s = NULL;
+            if (source == server.current_client)
+                freeClientAsync(source);
+            else
+                freeClient(source);
+        }
+        replicationDiscardCachedPrimary();
+        cancelReplicationHandshake(0);
+        replFreeStreamReader();
+        server.repl_state = REPL_STATE_NONE;
+        server.primary_port = 0;
+        server.replicas_eldb = -1;
+        if (server.aof_enabled && server.aof_state == AOF_OFF) restartAOFAfterSYNC();
+        return;
+    }
     if (server.primary && server.primary == server.current_client) {
         /* The primary is running this command, so it is still in use until the
          * command returns. Free it then instead of caching it. */
@@ -5558,7 +5632,7 @@ void roleCommand(client *c) {
         return;
     }
 
-    if (server.primary_host == NULL) {
+    if (server.primary_host == NULL || clusterShardAttachment()) {
         listIter li;
         listNode *ln;
         void *mbcount;
@@ -6171,6 +6245,7 @@ void handleBioThreadFinishedRDBDownload(void) {
 
 /* Replication cron function, called 1 time per second. */
 void replicationCron(void) {
+    clusterShardReplicationCron();
     static long long replication_cron_loops = 0;
 
     /* Converge replication transports to the current repl-compression

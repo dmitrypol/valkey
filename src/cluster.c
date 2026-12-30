@@ -39,6 +39,7 @@
 
 #include "server.h"
 #include "cluster.h"
+#include "cluster_shardreplicate.h"
 #include "cluster_slot_stats.h"
 #include "module.h"
 #include "crc16_slottable.h"
@@ -883,6 +884,8 @@ void clusterCommandHelp(client *c) {
         "SLOT-STATS ORDERBY <metric> [LIMIT <limit>] [ASC|DESC]",
         "    Return an array of slot usage statistics for slots assigned to the current node, sorted by <metric>.",
         "    <metric> is key-count, cpu-usec, network-bytes-in or network-bytes-out (all but key-count need cluster-slot-stats-enabled).",
+        "SHARDREPLICATE <upstream-ip> <upstream-port> | NO ONE",
+        "    Start or stop cross-cluster replication on a downstream shard primary.",
         "SHARDS",
         "    Return information about slot range mappings and the nodes associated with them.",
         NULL};
@@ -921,10 +924,13 @@ void clusterCommand(client *c) {
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "shards") && c->argc == 2) {
         /* CLUSTER SHARDS */
         clusterCommandShards(c);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "shardreplicate") && c->argc == 4) {
+        clusterCommandShardReplicate(c);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "info") && c->argc == 2) {
         /* CLUSTER INFO */
 
         sds info = genClusterInfoString(sdsempty());
+        info = clusterShardReplicationInfo(info);
 
         /* Produce the reply protocol. */
         addReplyVerbatim(c, info, sdslen(info), "txt");
