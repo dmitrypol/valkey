@@ -709,6 +709,11 @@ bool clusterIsSlotImporting(int slot) {
 }
 
 int validateSlotMigrationCanStartOrReply(client *c) {
+    /* Check both MIGRATESLOTS (after credential redaction) and live SYNCSLOTS ESTABLISH. */
+    if (isClusterCcrDownstream() && !mustObeyClient(c)) {
+        addReplyError(c, "Slot migration is not allowed on a downstream CCR node");
+        return C_ERR;
+    }
     if (moduleVerifyAllAllowAtomicSlotMigrationOrReply(c) == C_ERR) {
         return C_ERR;
     }
