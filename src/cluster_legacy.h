@@ -499,6 +499,7 @@ struct _clusterNode {
     sds announce_client_ipv4;                /* IPv4 for clients only. */
     sds announce_client_ipv6;                /* IPv6 for clients only. */
     sds hostname;                            /* The known hostname for this node */
+    sds ccr;                                 /* Optional validated CCR topology JSON, local to nodes.conf */
     sds human_nodename;                      /* The known human readable nodename for this node */
     sds availability_zone;                   /* The known availability zone for this node */
     int tcp_port;                            /* Latest known clients TCP port. */
