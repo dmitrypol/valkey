@@ -52,6 +52,7 @@ void clusterInitLast(void);
 void clusterCron(void);
 void clusterBeforeSleep(void);
 int verifyClusterConfigWithData(void);
+int verifyClusterNodeId(const char *name, int length);
 void clusterHandleServerShutdown(bool auto_failover);
 
 int clusterModuleMessageLengthValid(uint32_t len);
@@ -81,6 +82,9 @@ int isClusterHealthy(void);
 
 sds clusterGenNodesDescription(client *c, int filter, int tls_primary);
 sds genClusterInfoString(sds info);
+bool clusterCcrSlotGranted(int slot);
+void clusterRefreshCcrDownstreams(void);
+sds genClusterCcrInfoString(sds info);
 /* handle implementation specific debug cluster commands. Return 1 if handled, 0 otherwise. */
 int handleDebugClusterCommand(client *c);
 const char **clusterDebugCommandExtendedHelp(void);
@@ -95,6 +99,7 @@ mstime_t clusterManualFailoverTimeLimit(void);
 void clusterCommandSlots(client *c);
 void clusterCommandMyId(client *c);
 void clusterCommandMyShardId(client *c);
+void clusterCommandMyShard(client *c);
 void clusterCommandShards(client *c);
 sds clusterGenNodeDescription(client *c, clusterNode *node, int tls_primary);
 

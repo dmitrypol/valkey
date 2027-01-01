@@ -84,3 +84,10 @@ More information about the Current Epoch and Config Epoch variables are availabl
 ## Reply
 
 Verbatim string: A map between named fields and values in the form of `<field>:<value>` lines separated by newlines composed by the two bytes `CRLF`.
+
+Use `CLUSTER INFO CCR` to inspect cross-cluster replication for the current
+shard. The reply includes the configured CCR role and the local shard ID.
+An upstream primary reports the replication history and connected downstreams.
+A downstream with an attachment reports its upstream shard ID and known
+upstream members. Its primary also reports the link state and applied
+upstream offset.

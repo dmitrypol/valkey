@@ -5,6 +5,7 @@
  */
 
 #include "cluster_migrateslots.h"
+#include "cluster_cross_repl.h"
 #include "bio.h"
 #include "io_threads.h"
 #include "module.h"
@@ -89,6 +90,11 @@ typedef struct slotMigrationJob {
                                                * tracking a slot migration occurring somewhere else
                                                * (e.g. primary, or previous snapshot). */
 
+    /* The debug CCR relay drives a real import with two distinct grants. */
+    bool ccr_import;
+    bool ccr_upstream_finished;
+    mstime_t ccr_last_request;
+
     /* State needed during client establishment */
     connection *conn; /* Connection to slot import source node. */
     sds response_buf;
@@ -116,6 +122,7 @@ static slotMigrationJob *createSlotExportJob(clusterNode *target_node,
 static bool isSlotExportPauseTimedOut(slotMigrationJob *job);
 static void freeSlotMigrationJobAuth(slotMigrationJob *job);
 static void resetSlotMigrationJob(slotMigrationJob *job);
+static void clusterRequestCcrHandoff(slotMigrationJob *job);
 static void finishSlotMigrationJob(slotMigrationJob *job,
                                    slotMigrationJobState state,
                                    char *message);
@@ -709,6 +716,11 @@ bool clusterIsSlotImporting(int slot) {
 }
 
 int validateSlotMigrationCanStartOrReply(client *c) {
+    /* Check both MIGRATESLOTS (after credential redaction) and live SYNCSLOTS ESTABLISH. */
+    if (isClusterCcrDownstream() && !mustObeyClient(c)) {
+        addReplyError(c, "Slot migration is not allowed on a downstream CCR node");
+        return C_ERR;
+    }
     if (moduleVerifyAllAllowAtomicSlotMigrationOrReply(c) == C_ERR) {
         return C_ERR;
     }
@@ -838,6 +850,7 @@ void clusterCommandSyncSlotsEstablish(client *c) {
     }
 
     slotMigrationJob *job = createSlotImportJob(c, source_node, name, slot_ranges, server.db);
+    job->ccr_import = c->flag.primary && clusterShardAttachment() != NULL;
     fireModuleSlotMigrationEvent(job, VALKEYMODULE_SUBEVENT_ATOMIC_SLOT_MIGRATION_IMPORT_STARTED);
     slotMigrationJobListAdd(job, true);
     /* A forkless sync that is still scanning would drop the migration's
@@ -931,6 +944,7 @@ void clusterCommandSyncSlotsFailoverGranted(client *c) {
     clusterDoBeforeSleep(CLUSTER_TODO_HANDLE_SLOT_MIGRATION);
 }
 
+
 /* Sent by a target primary to a replica in its shard to inform that an ongoing
  * slot import is now finished. */
 void clusterCommandSyncSlotsFinish(client *c) {
@@ -942,6 +956,7 @@ void clusterCommandSyncSlotsFinish(client *c) {
                          "by slot migration clients");
         return;
     }
+
 
     char *name = NULL;
     char *state = NULL;
@@ -989,6 +1004,19 @@ void clusterCommandSyncSlotsFinish(client *c) {
     slotMigrationJob *job = clusterLookupMigrationJob(name);
     if (!job) {
         addReplyError(c, "No such slot migration job");
+        return;
+    }
+
+    if (job->ccr_import && c->flag.primary && clusterShardAttachment()) {
+        c->repl_data->ccr_skip_forward = true;
+        preventCommandPropagation(c);
+        if (!isSlotMigrationJobInProgress(job)) return;
+        if (!strcasecmp(state, "success")) {
+            job->ccr_upstream_finished = true;
+            clusterRequestCcrHandoff(job);
+        } else {
+            finishSlotMigrationJob(job, SLOT_MIGRATION_JOB_FAILED, message);
+        }
         return;
     }
 
@@ -2275,7 +2303,7 @@ void proceedWithSlotMigration(slotMigrationJob *job) {
             /* Waiting for FAILOVER-GRANTED response */
             return;
         case SLOT_IMPORT_FAILOVER_GRANTED:
-            if (!server.debug_slot_migration_prevent_failover) {
+            if (job->ccr_import || !server.debug_slot_migration_prevent_failover) {
                 performSlotImportJobFailover(job);
 
                 serverLog(LL_NOTICE,
@@ -2816,9 +2844,13 @@ void clusterSlotMigrationCron(void) {
     while ((ln = listNext(&li)) != NULL) {
         job = ln->value;
 
+        if (job->ccr_import && job->ccr_upstream_finished && job->state == SLOT_IMPORT_OCCURRING_ON_PRIMARY &&
+            mstime() - job->ccr_last_request >= 1000)
+            clusterRequestCcrHandoff(job);
+
         /* Note that after granting failover, we no longer care about the
          * connection timeout, since we will use pause timeout. */
-        if (isSlotMigrationJobInProgress(job) &&
+        if (!job->ccr_import && isSlotMigrationJobInProgress(job) &&
             job->state != SLOT_EXPORT_FAILOVER_GRANTED &&
             job->state != SLOT_IMPORT_OCCURRING_ON_PRIMARY) {
             serverAssert(job->type == SLOT_MIGRATION_EXPORT || job->client);
@@ -2846,7 +2878,7 @@ void clusterSlotMigrationCron(void) {
 
         proceedWithSlotMigration(job);
 
-        if (isSlotMigrationJobInProgress(job) &&
+        if (!job->ccr_import && isSlotMigrationJobInProgress(job) &&
             job->state != SLOT_EXPORT_FAILOVER_GRANTED &&
             canSlotMigrationJobSendAck(job)) {
             /* For slot exports, the timer is refreshed on any interaction, so we
@@ -2961,4 +2993,48 @@ void clusterCommandSyncSlots(client *c) {
         return;
     }
     addReplyErrorObject(c, shared.syntaxerr);
+}
+
+/* ------------------------------- CCR HANDOFF ------------------------------ */
+
+static clusterNode *clusterBuildCcrHandoff(slotMigrationJob *job, clusterMsgCcrHandoff *handoff) {
+    clusterNode *source = NULL;
+    listIter li;
+    listRewind(job->slot_ranges, &li);
+    listNode *ln;
+    while ((ln = listNext(&li))) {
+        slotRange *range = listNodeValue(ln);
+        for (int slot = range->start_slot; slot <= range->end_slot; slot++) {
+            clusterNode *owner = getNodeBySlot(slot);
+            if (!owner || owner == server.cluster->myself || !nodeIsPrimary(owner) || (source && source != owner))
+                return NULL;
+            source = owner;
+            handoff->slots[slot / 8] |= 1 << (slot % 8);
+        }
+    }
+    if (source) {
+        handoff->source_epoch = htonu64(source->configEpoch);
+        memcpy(handoff->migration_id, job->name, CLUSTER_NAMELEN);
+    }
+    return source;
+}
+
+static void clusterRequestCcrHandoff(slotMigrationJob *job) {
+    if (!nodeIsPrimary(server.cluster->myself) || !clusterShardAttachment()) return;
+    clusterMsgCcrHandoff handoff = {0};
+    clusterNode *source = clusterBuildCcrHandoff(job, &handoff);
+    job->ccr_last_request = mstime();
+    if (source) clusterSendCcrHandoff(source, CLUSTERMSG_TYPE_CCR_REQUEST, &handoff);
+}
+
+void clusterApplyCcrGrant(clusterNode *source, const clusterMsgCcrHandoff *handoff) {
+    sds id = sdsnewlen(handoff->migration_id, CLUSTER_NAMELEN);
+    slotMigrationJob *job = clusterLookupMigrationJob(id);
+    sdsfree(id);
+    if (!job || !job->ccr_import || !job->ccr_upstream_finished || job->state != SLOT_IMPORT_OCCURRING_ON_PRIMARY)
+        return;
+    clusterMsgCcrHandoff expected = {0};
+    if (clusterBuildCcrHandoff(job, &expected) != source || memcmp(handoff, &expected, sizeof(expected))) return;
+    updateSlotMigrationJobState(job, SLOT_IMPORT_FAILOVER_GRANTED);
+    clusterDoBeforeSleep(CLUSTER_TODO_HANDLE_SLOT_MIGRATION);
 }

@@ -29,6 +29,7 @@
 
 #include "server.h"
 #include "cluster.h"
+#include "cluster_cross_repl.h"
 #include "cluster_slot_stats.h"
 #include "cluster_migrateslots.h"
 #include "script.h"
@@ -4530,14 +4531,17 @@ void commandProcessed(client *c) {
         long long applied = c->repl_data->reploff - prev_offset;
         if (applied) {
             char *stream = c->querybuf + c->repl_data->repl_applied;
-            if (c->slot_migration_job) {
+            if (c->slot_migration_job || clusterShardAttachment()) {
                 /* What was applied ends with a command (or EXEC), so the db
                  * of the client is the one the proxied stream ends in. */
-                replicationFeedStreamFromSlotImport(c->repl_data->repl_applied_dbid, c->db->id, stream, applied);
+                if (!c->repl_data->ccr_skip_forward)
+                    replicationFeedStreamWithDb(c->repl_data->repl_applied_dbid, c->db->id, stream, applied);
                 c->repl_data->repl_applied_dbid = c->db->id;
             } else {
                 replicationFeedStreamFromPrimaryStream(stream, applied);
             }
+            c->repl_data->ccr_skip_forward = false;
+            if (clusterShardAttachment() && c->flag.primary) clusterShardRecordApplied(c);
             c->repl_data->repl_applied += applied;
         }
     }
@@ -6640,7 +6644,7 @@ void helloCommand(client *c) {
 
     if (!server.sentinel_mode) {
         addReplyBulkCString(c, "role");
-        addReplyBulkCString(c, server.primary_host ? "replica" : "master");
+        addReplyBulkCString(c, server.primary_host && !clusterShardAttachment() ? "replica" : "master");
     }
 
     addReplyBulkCString(c, "modules");

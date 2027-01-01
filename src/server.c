@@ -37,6 +37,7 @@
 #include "connection.h"
 #include "monotonic.h"
 #include "cluster.h"
+#include "cluster_cross_repl.h"
 #include "cluster_slot_stats.h"
 #include "cluster_migrateslots.h"
 #include "commandlog.h"
@@ -1385,7 +1386,7 @@ void databasesCron(void) {
     /* Expire keys by random sampling. Not required for replicas
      * as primary will synthesize DELs for us. */
     if (server.active_expire_enabled) {
-        if (!iAmPrimary()) {
+        if (!iAmPrimary() || clusterShardAttachment()) {
             expireReplicaKeys();
         } else {
             if (!server.import_mode) {
@@ -2041,7 +2042,7 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
     /* Run a fast expire cycle (the called function will return
      * ASAP if a fast cycle is not needed). */
     ustime_t expire_cycle_time = 0;
-    if (server.active_expire_enabled && !server.import_mode && iAmPrimary()) {
+    if (server.active_expire_enabled && !server.import_mode && iAmPrimary() && !clusterShardAttachment()) {
         expire_cycle_time = activeExpireCycle(ACTIVE_EXPIRE_CYCLE_FAST);
     }
 
@@ -2314,6 +2315,7 @@ void createSharedObjects(void) {
     createSharedObjectsForCompat(1);
     updateSharedObjectsWithCompat();
     shared.primarydownerr = createSharedString("-MASTERDOWN Link with MASTER is down and replica-serve-stale-data is set to 'no'.\r\n");
+    shared.roccrerr = createSharedString("-READONLY Cannot write to a downstream CCR node.\r\n");
     shared.roreplicaerr = createSharedString("-READONLY You can't write against a read only replica.\r\n");
     shared.noautherr = createSharedString("-NOAUTH Authentication required.\r\n");
     shared.oomerr = createSharedString("-OOM command not allowed when used memory > 'maxmemory'.\r\n");
@@ -3896,7 +3898,8 @@ static int shouldPropagate(int target) {
     }
     if (target & PROPAGATE_REPL) {
         if (clusterIsAnySlotExporting()) return 1;
-        if (server.primary_host == NULL && (server.repl_backlog || listLength(server.replicas) != 0)) return 1;
+        if ((server.primary_host == NULL || (clusterShardAttachment() && server.server_del_keys_in_slot)) &&
+            (server.repl_backlog || listLength(server.replicas) != 0)) return 1;
     }
 
     return 0;
@@ -3951,7 +3954,8 @@ static void propagateNow(int dbid, robj **argv, int argc, int target, int slot) 
      * when we have replicas. */
     int propagate_to_repl = target & PROPAGATE_REPL;
     if (propagate_to_repl && !propagate_to_aof) {
-        propagate_to_repl = server.primary_host == NULL && (server.repl_backlog || listLength(server.replicas) != 0);
+        propagate_to_repl = (server.primary_host == NULL || (clusterShardAttachment() && server.server_del_keys_in_slot)) &&
+                            (server.repl_backlog || listLength(server.replicas) != 0);
     }
     int propagate_to_slot_migration = target & PROPAGATE_REPL && clusterIsAnySlotExporting();
 
@@ -5071,6 +5075,11 @@ int processCommand(client *c) {
         }
     }
 
+    if (is_write_command && isClusterCcrDownstream() && !obey_client) {
+        rejectCommand(c, shared.roccrerr, 1);
+        return C_OK;
+    }
+
     /* Don't accept write commands if there are not enough good replicas and
      * user configured the min-replicas-to-write option. */
     if (is_write_command && !checkGoodReplicasStatus()) {
@@ -5080,7 +5089,8 @@ int processCommand(client *c) {
 
     /* Don't accept write commands if this is a read only replica. But
      * accept write commands if this is our primary. */
-    if (server.primary_host && server.repl_replica_ro && !obey_client && is_write_command) {
+    if (!obey_client && is_write_command &&
+        server.primary_host && server.repl_replica_ro) {
         rejectCommand(c, shared.roreplicaerr, 1);
         return C_OK;
     }
@@ -7115,8 +7125,8 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
         info = sdscatprintf(info,
                             "# Replication\r\n"
                             "role:%s\r\n",
-                            server.primary_host == NULL ? "master" : "slave");
-        if (server.primary_host) {
+                            server.primary_host && !clusterShardAttachment() ? "slave" : "master");
+        if (server.primary_host && !clusterShardAttachment()) {
             long long replica_repl_offset = 1;
             long long replica_read_repl_offset = 1;
 

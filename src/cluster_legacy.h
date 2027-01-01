@@ -171,7 +171,9 @@ typedef enum {
 #define CLUSTERMSG_TYPE_MODULE 9                /* Module cluster API message. */
 #define CLUSTERMSG_TYPE_PUBLISHSHARD 10         /* Pub/Sub Publish shard propagation */
 #define CLUSTERMSG_TYPE_FAILOVER_AUTH_NACK 11   /* No, you don't have my vote. */
-#define CLUSTERMSG_TYPE_COUNT 12                /* Total number of message types. */
+#define CLUSTERMSG_TYPE_CCR_REQUEST 12
+#define CLUSTERMSG_TYPE_CCR_GRANT 13
+#define CLUSTERMSG_TYPE_COUNT 14 /* Total number of message types. */
 
 #define CLUSTERMSG_LIGHT 0x8000 /* Modifier bit for message types that support light header */
 
@@ -250,6 +252,8 @@ typedef enum {
     CLUSTERMSG_EXT_TYPE_CLIENT_TLS_PORT,
     CLUSTERMSG_EXT_TYPE_AVAILABILITY_ZONE,
     CLUSTERMSG_EXT_TYPE_REPLICA_PRIORITY,
+    CLUSTERMSG_EXT_TYPE_CCR_SHARD_PEERS,
+    CLUSTERMSG_EXT_TYPE_CCR_UPSTREAM_ID,
 } clusterMsgPingtypes;
 
 /* Helper function for making sure extensions are eight byte aligned. */
@@ -298,6 +302,40 @@ typedef struct {
     unsigned int replica_priority; /* The replica priority. */
 } clusterMsgPingExtReplicaPriority;
 
+enum {
+    CCR_DETACHED,
+    CCR_UPSTREAM,
+    CCR_DOWNSTREAM
+};
+
+/* CCR snapshots are relayed in network byte order. Cluster bus extensions
+ * must have a length that is a multiple of 8 bytes. The unused fields pad
+ * the header and each peer record to a multiple of 8 bytes, keeping the
+ * extension aligned for any peer count. */
+typedef struct {
+    char shard_id[CLUSTER_NAMELEN];
+    char node_id[CLUSTER_NAMELEN];
+    char ip[NET_IP_STR_LEN]; /* NUL-terminated IPv4 or IPv6 literal. */
+    uint16_t port;
+    uint8_t role; /* 0 = replica, 1 = primary. */
+    uint8_t unused[7];
+} clusterMsgCcrPeer;
+
+typedef struct {
+    uint64_t version;
+    uint16_t peer_count;
+    uint8_t role; /* CCR_DETACHED, CCR_UPSTREAM or CCR_DOWNSTREAM. */
+    uint8_t unused[5];
+    clusterMsgCcrPeer peers[];
+} clusterMsgPingExtCcrShardPeers;
+
+const clusterMsgPingExtCcrShardPeers *clusterGetCcrShardPeers(void);
+int clusterSetCcrShardPeers(clusterMsgPingExtCcrShardPeers *snapshot, size_t len);
+bool clusterCcrUpstreamClaimed(const char *id);
+
+static_assert(sizeof(clusterMsgCcrPeer) == 136, "");
+static_assert(sizeof(clusterMsgPingExtCcrShardPeers) == 16, "");
+
 typedef struct {
     uint32_t length; /* Total length of this extension message (including this header) */
     uint16_t type;   /* Type of this extension message (see clusterMsgPingtypes) */
@@ -317,6 +355,15 @@ typedef struct {
               * byte aligned, regardless of its content. */
 } clusterMsgPingExt;
 
+typedef struct {
+    uint64_t source_epoch;
+    char migration_id[CLUSTER_NAMELEN];
+    unsigned char slots[CLUSTER_SLOTS / 8];
+} clusterMsgCcrHandoff;
+
+void clusterSendCcrHandoff(clusterNode *node, int type, const clusterMsgCcrHandoff *handoff);
+void clusterApplyCcrGrant(clusterNode *source, const clusterMsgCcrHandoff *handoff);
+
 union clusterMsgData {
     /* PING, MEET and PONG */
     struct {
@@ -326,6 +373,8 @@ union clusterMsgData {
          * messages. We can't explicitly define them here though, since
          * the gossip array isn't the real length of the gossip data. */
     } ping;
+
+    clusterMsgCcrHandoff ccr_handoff;
 
     /* FAIL */
     struct {
@@ -499,6 +548,8 @@ struct _clusterNode {
     sds announce_client_ipv4;                /* IPv4 for clients only. */
     sds announce_client_ipv6;                /* IPv6 for clients only. */
     sds hostname;                            /* The known hostname for this node */
+    char ccr_upstream_id[CLUSTER_NAMELEN];   /* Peer attachment claim. */
+    sds ccr;                                 /* Optional validated CCR topology JSON, local to nodes.conf */
     sds human_nodename;                      /* The known human readable nodename for this node */
     sds availability_zone;                   /* The known availability zone for this node */
     int tcp_port;                            /* Latest known clients TCP port. */
@@ -537,7 +588,9 @@ struct clusterState {
     dict *nodes;            /* Hash table of name -> clusterNode structures */
     dict *shards;           /* Hash table of shard_id -> list (of nodes) structures */
     dict *nodes_black_list; /* Nodes we don't re-add for a few seconds. */
+    clusterMsgPingExtCcrShardPeers *ccr_peers;
     dict *migrating_slots_to;
+    clusterMsgCcrHandoff ccr_grant;
     dict *importing_slots_from;
     clusterNode *slots[CLUSTER_SLOTS];
     list *slot_migration_jobs; /* List storing all slot migration jobs. Stored
