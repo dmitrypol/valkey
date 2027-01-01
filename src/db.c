@@ -1026,6 +1026,7 @@ void keysCommand(client *c) {
     while (kvs_di ? kvstoreHashtableIteratorNext(kvs_di, &next) : kvstoreIteratorNext(kvs_it, &next)) {
         robj *val = next;
         sds key = objectGetKey(val);
+        if (isClusterCcrDownstream() && clusterCcrSlotGranted(getKVStoreIndexForKey(key))) continue;
         if (allkeys || stringmatchlen(pattern, plen, key, sdslen(key), 0)) {
             if (!objectIsExpired(val)) {
                 addReplyBulkCBuffer(c, key, sdslen(key));
@@ -1085,6 +1086,7 @@ void keysScanCallback(void *privdata, void *entry, int didx) {
     scanData *data = (scanData *)privdata;
     robj *obj = entry;
     data->sampled++;
+    if (clusterCcrSlotGranted(didx)) return;
 
     /* Filter an object if it isn't the type we want. */
     if (data->type != LLONG_MAX) {

@@ -39,6 +39,7 @@
 
 #include "server.h"
 #include "cluster.h"
+#include "cluster_cross_repl.h"
 #include "cluster_slot_stats.h"
 #include "module.h"
 #include "crc16_slottable.h"
@@ -862,14 +863,16 @@ void clusterCommandHelp(client *c) {
         "    Return the number of keys in <slot>.",
         "GETKEYSINSLOT <slot> <count>",
         "    Return key names stored by current node in a slot.",
-        "INFO",
-        "    Return information about the cluster.",
+        "INFO [CCR]",
+        "    Return information about the cluster, or just the cross-cluster replication section.",
         "KEYSLOT <key>",
         "    Return the hash slot for <key>.",
         "MYID",
         "    Return the node id.",
         "MYSHARDID",
         "    Return the node's shard id.",
+        "MYSHARD",
+        "    Return slot ranges and nodes in the current shard.",
         "NODES",
         "    Return cluster configuration seen by node. Output format:",
         "    <id> <ip:port@bus-port[,hostname]> <flags> <primary> <pings> <pongs> <epoch> <link> <slot> ...",
@@ -883,6 +886,10 @@ void clusterCommandHelp(client *c) {
         "SLOT-STATS ORDERBY <metric> [LIMIT <limit>] [ASC|DESC]",
         "    Return an array of slot usage statistics for slots assigned to the current node, sorted by <metric>.",
         "    <metric> is key-count, cpu-usec, network-bytes-in or network-bytes-out (all but key-count need cluster-slot-stats-enabled).",
+        "SHARDCOMPARE <remote-host> <remote-port> [AUTH <remote-user> <remote-password>] [TIMEOUT <milliseconds>]",
+        "    Compare local slot ownership with a remote cluster and recommend local migrations.",
+        "SHARDREPLICATE <upstream-ip> <upstream-port> | NO ONE",
+        "    Start or stop cross-cluster replication on a downstream shard primary.",
         "SHARDS",
         "    Return information about slot range mappings and the nodes associated with them.",
         NULL};
@@ -915,16 +922,27 @@ void clusterCommand(client *c) {
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "myshardid") && c->argc == 2) {
         /* CLUSTER MYSHARDID */
         clusterCommandMyShardId(c);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "myshard") && c->argc == 2) {
+        /* CLUSTER MYSHARD */
+        clusterCommandMyShard(c);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "slots") && c->argc == 2) {
         /* CLUSTER SLOTS */
         clusterCommandSlots(c);
     } else if (!strcasecmp(objectGetVal(c->argv[1]), "shards") && c->argc == 2) {
         /* CLUSTER SHARDS */
         clusterCommandShards(c);
-    } else if (!strcasecmp(objectGetVal(c->argv[1]), "info") && c->argc == 2) {
-        /* CLUSTER INFO */
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "shardreplicate") && c->argc == 4) {
+        clusterCommandShardReplicate(c);
+    } else if (!strcasecmp(objectGetVal(c->argv[1]), "info")) {
+        /* CLUSTER INFO [CCR] */
+        if (c->argc != 2 && (c->argc != 3 || strcasecmp(objectGetVal(c->argv[2]), "ccr"))) {
+            addReplySubcommandSyntaxError(c);
+            return;
+        }
 
-        sds info = genClusterInfoString(sdsempty());
+        sds info = sdsempty();
+        if (c->argc == 2) info = sdscat(genClusterInfoString(info), "\r\n");
+        info = genClusterCcrInfoString(info);
 
         /* Produce the reply protocol. */
         addReplyVerbatim(c, info, sdslen(info), "txt");
@@ -1302,6 +1320,10 @@ after_checking_each_key:
 
     /* If we don't have all the keys and we are migrating the slot, send
      * an ASK redirection or TRYAGAIN. */
+    if (migrating_slot && clusterCcrSlotGranted(c->slot)) {
+        if (error_code) *error_code = CLUSTER_REDIR_UNSTABLE;
+        return NULL;
+    }
     if (migrating_slot && missing_keys) {
         /* If we have keys but we don't have all keys, we return TRYAGAIN */
         if (existing_keys) {

@@ -534,6 +534,7 @@ ENGINE_SERVER_OBJ = \
     call_reply.o \
     childinfo.o \
     cluster.o \
+    cluster_cross_repl.o \
     cluster_legacy.o \
     cluster_migrateslots.o \
     cluster_slot_stats.o \

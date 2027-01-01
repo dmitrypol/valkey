@@ -1,0 +1,58 @@
+{
+    "SHARDCOMPARE": {
+        "summary": "Compares shard counts and slot ownership with a remote cluster and recommends local migrations.",
+        "complexity": "O(N log N + S log S) for N shards and S slots, plus the remote reply size.",
+        "group": "cluster",
+        "since": "9.2.2",
+        "arity": -4,
+        "container": "CLUSTER",
+        "function": "clusterShardCompareCommand",
+        "command_flags": [
+            "ADMIN",
+            "READONLY",
+            "STALE",
+            "BLOCKING",
+            "NOSCRIPT",
+            "NO_MULTI"
+        ],
+        "acl_categories": [
+            "ADMIN",
+            "DANGEROUS",
+            "READ",
+            "BLOCKING",
+            "SLOW"
+        ],
+        "arguments": [
+            {
+                "name": "remote-host",
+                "type": "string"
+            },
+            {
+                "name": "remote-port",
+                "type": "integer"
+            },
+            {
+                "name": "auth",
+                "token": "AUTH",
+                "type": "block",
+                "optional": true,
+                "arguments": [
+                    {
+                        "name": "remote-user",
+                        "type": "string"
+                    },
+                    {
+                        "name": "remote-password",
+                        "type": "string"
+                    }
+                ]
+            },
+            {
+                "name": "milliseconds",
+                "token": "TIMEOUT",
+                "type": "integer",
+                "optional": true
+            }
+        ]
+    }
+}

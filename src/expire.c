@@ -465,6 +465,7 @@ static ustime_t activeExpireCycleJob(enum activeExpiryType jobType, int cycleTyp
  *
  * Returns the time spend on active expiration in microseconds. */
 ustime_t activeExpireCycle(int type) {
+    if (isClusterCcrDownstream()) return 0;
     /* If 'expire' action is paused, for whatever reason, then don't expire any key.
      * Typically, at the end of the pause we will properly expire the key OR we
      * will have failed over and the new primary will send us the expire. */
@@ -987,6 +988,10 @@ bool timestampIsExpired(mstime_t when) {
  * so to treat it as "expired" without actively deleting it. */
 expirationPolicy getExpirationPolicyWithFlags(int flags) {
     if (server.loading) return POLICY_IGNORE_EXPIRE;
+    if (isClusterCcrDownstream()) {
+        if (server.current_client && mustObeyClient(server.current_client)) return POLICY_IGNORE_EXPIRE;
+        return POLICY_KEEP_EXPIRED;
+    }
 
     /* If we are running in the context of a replica, instead of
      * evicting the expired key from the database, we return ASAP:

@@ -368,6 +368,8 @@ typedef enum blocking_type {
     BLOCKED_POSTPONE, /* Blocked by processCommand, re-try processing later. */
     BLOCKED_SHUTDOWN, /* SHUTDOWN. */
     BLOCKED_INUSE,    /* Key in use by background thread. */
+    BLOCKED_SHARDCOMPARE,   /* Waiting for a remote CLUSTER SHARDS reply. */
+    BLOCKED_SHARDREPLICATE, /* Validating a remote shard before starting replication. */
     BLOCKED_NUM,      /* Number of blocked states. */
     BLOCKED_END       /* End of enumeration */
 } blocking_type;
@@ -682,6 +684,11 @@ typedef struct {
     uint32_t paused_actions; /* Bitmask of actions */
     mstime_t end;
 } pause_event;
+
+enum {
+    CLUSTER_CCR_ROLE_UPSTREAM,
+    CLUSTER_CCR_ROLE_DOWNSTREAM
+};
 
 /* Ways that a clusters endpoint can be described */
 typedef enum {
@@ -1072,6 +1079,7 @@ typedef struct blockingState {
     int unblock_on_nokey; /* Whether to unblock the client when at least one of the keys
                              is deleted or does not exist anymore */
     union {
+        struct shardCompareRequest *shard_request; /* SHARDCOMPARE needs only the pending request, so it shares the list node storage. */
         listNode *client_waiting_acks_list_node; /* list node in server.clients_waiting_acks list. */
         listNode *postponed_list_node;           /* list node in server.postponed_clients */
         listNode *generic_blocked_list_node;     /* generic placeholder for blocked clients utility lists.
@@ -1390,6 +1398,8 @@ typedef struct ClientReplicationData {
                                            see the definition of replBufBlock. */
     size_t ref_block_pos;                /* Access position of referenced buffer block,
                                            i.e. the next offset to send. */
+    bool ccr_skip_forward;               /* CCR control consumed locally. */
+    sds ccr_shard_id;                    /* Downstream shard ID for cross-cluster streams. */
     sds replica_nodeid;                  /* Node id in cluster mode. */
 
     replicaCompressionState *repl_compression; /* Primary-side compression state for this link, or NULL for plaintext. */
@@ -1637,7 +1647,7 @@ struct sentinelConfig {
 struct sharedObjectsStruct {
     robj *ok, *err, *emptybulk, *czero, *cone, *pong, *space, *queued, *null[4], *nullarray[4], *emptymap[4],
         *emptyset[4], *emptyarray, *wrongtypeerr, *nokeyerr, *syntaxerr, *sameobjecterr, *outofrangeerr, *noscripterr,
-        *loadingerr, *slowevalerr, *slowscripterr, *slowmoduleerr, *bgsaveerr, *primarydownerr, *roreplicaerr,
+        *loadingerr, *slowevalerr, *slowscripterr, *slowmoduleerr, *bgsaveerr, *primarydownerr, *roreplicaerr, *roccrerr,
         *loadingerr_variants[2], *slowevalerr_variants[2], *slowscripterr_variants[2], *slowmoduleerr_variants[2],
         *bgsaveerr_variants[2],
         *execaborterr, *noautherr, *noreplicaserr, *busykeyerr, *oomerr, *plus, *messagebulk, *pmessagebulk,
@@ -2544,6 +2554,7 @@ struct valkeyServer {
     char *cluster_announce_client_ipv6;                    /* IPv6 for clients, to announce on cluster bus. */
     char *cluster_announce_hostname;                       /* hostname to announce on cluster bus. */
     char *cluster_announce_human_nodename;                 /* Human readable node name assigned to a node. */
+    int cluster_ccr_role;                                  /* Node-local cross-cluster replication role. */
     int cluster_preferred_endpoint_type;                   /* Use the announced hostname when available. */
     int cluster_announce_port;                             /* base port to announce on cluster bus. */
     int cluster_announce_tls_port;                         /* TLS port to announce on cluster bus. */
@@ -3139,6 +3150,10 @@ typedef struct clusterScanCtx {
 
 extern struct valkeyServer server;
 
+static inline bool isClusterCcrDownstream(void) {
+    return server.cluster_enabled && server.cluster_ccr_role == CLUSTER_CCR_ROLE_DOWNSTREAM;
+}
+
 static inline bool onServerMainThread(void) {
     return pthread_equal(server.main_thread_id, pthread_self()) != 0;
 }
@@ -3562,7 +3577,7 @@ void wakeReplicasForDurableProgress(void);
 int replicationWaitsForAofRewrite(void);
 void replicationFeedReplicas(int dictid, robj **argv, int argc);
 void replicationFeedStreamFromPrimaryStream(char *buf, size_t buflen);
-void replicationFeedStreamFromSlotImport(int start_dbid, int end_dbid, char *buf, size_t buflen);
+void replicationFeedStreamWithDb(int start_dbid, int end_dbid, char *buf, size_t buflen);
 void resetReplicationBuffer(void);
 void feedReplicationBuffer(char *buf, size_t len);
 void freeReplicaReferencedReplBuffer(client *replica);
@@ -4575,6 +4590,7 @@ void sunsubscribeCommand(client *c);
 void watchCommand(client *c);
 void unwatchCommand(client *c);
 void clusterCommand(client *c);
+void clusterShardCompareCommand(client *c);
 void clusterKeySlotCommand(client *c);
 void clusterSlotStatsCommand(client *c);
 void clusterscanCommand(client *c);
@@ -4768,6 +4784,7 @@ void debugPauseProcess(void);
 #define serverDebugMark() printf("-- MARK %s:%d --\n", __FILE__, __LINE__)
 
 void serverInitThreadAttribute(pthread_attr_t *attr);
+const char *replstateToString(int replstate);
 int iAmPrimary(void);
 
 #define STRINGIFY_(x) #x

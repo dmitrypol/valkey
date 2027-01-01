@@ -42,6 +42,7 @@
 #include "cluster_legacy.h"
 #include "cluster_slot_stats.h"
 #include "cluster_migrateslots.h"
+#include "cluster_cross_repl.h"
 #include "endianconv.h"
 #include "connection.h"
 #include "connhelpers.h"
@@ -49,6 +50,7 @@
 #include "io_threads.h"
 #include "bio.h"
 
+#include <ctype.h>
 #include <stdlib.h>
 #include <sys/types.h>
 #include <sys/socket.h>
@@ -141,15 +143,19 @@ int auxAnnounceClientTlsPortPresent(clusterNode *n);
 int auxReplicaPrioritySetter(clusterNode *n, void *value, size_t length);
 sds auxReplicaPriorityGetter(clusterNode *n, sds s);
 int auxReplicaPriorityPresent(clusterNode *n);
+static int auxCcrSetter(clusterNode *n, void *value, size_t length);
+static sds auxCcrGetter(clusterNode *n, sds s);
+static int auxCcrPresent(clusterNode *n);
 static void clusterBuildMessageHdrLight(clusterMsgLight *hdr, int type, size_t msglen);
 static void clusterBuildMessageHdr(clusterMsg *hdr, int type, size_t msglen);
 int freeClusterLink(clusterLink *link);
-int verifyClusterNodeId(const char *name, int length);
 sds clusterEncodeOpenSlotsAuxField(int rdbflags);
 int clusterDecodeOpenSlotsAuxField(int rdbflags, sds s);
 static int nodeExceedsHandshakeTimeout(clusterNode *node, mstime_t now);
 void clusterCommandFlushslot(client *c);
 int clusterAllReplicasThinkPrimaryIsFail(void);
+
+static void clusterGrantCcrSlots(clusterNode *target, const clusterMsgCcrHandoff *handoff);
 
 static inline clusterMsg *toClusterMsg(void *buf) {
     clusterMsgHeader *hdr = (clusterMsgHeader *)buf;
@@ -436,6 +442,7 @@ typedef enum {
     af_announce_client_tls_port,
     af_availability_zone,
     af_replica_priority,
+    af_ccr,
     af_count, /* must be the last field */
 } auxFieldIndex;
 
@@ -454,6 +461,7 @@ auxFieldHandler auxFieldHandlers[] = {
     {"client-tls-port", auxAnnounceClientTlsPortSetter, auxAnnounceClientTlsPortGetter, auxAnnounceClientTlsPortPresent},
     {"availability-zone", auxAvailabilityZoneSetter, auxAvailabilityZoneGetter, auxAvailabilityZonePresent},
     {"replica-priority", auxReplicaPrioritySetter, auxReplicaPriorityGetter, auxReplicaPriorityPresent},
+    {"ccr", auxCcrSetter, auxCcrGetter, auxCcrPresent},
 };
 
 int auxShardIdSetter(clusterNode *n, void *value, size_t length) {
@@ -670,6 +678,182 @@ int auxReplicaPriorityPresent(clusterNode *n) {
     return n->replica_priority != 0;
 }
 
+/* nodes.conf only. Keep compact JSON on the node so loading a combined
+ * view needs neither a local role nor live connections. The bundled JSON
+ * codec requires Lua and loses duplicate object keys. This fixed-depth
+ * grammar accepts keys in any order and only unescaped schema strings. */
+#define CCR_MAX_ENCODED_LEN (64 * 1024)
+
+static bool ccrConsume(const char **p, const char *token) {
+    size_t len = strlen(token);
+    if (strncmp(*p, token, len) != 0) return false;
+    *p += len;
+    return true;
+}
+
+static bool ccrReadId(const char **p, rax *ids, char *id) {
+    if (!ccrConsume(p, "\"")) return false;
+    const char *end = strchr(*p, '"');
+    if (!end || verifyClusterNodeId(*p, end - *p) != C_OK) return false;
+    if (!raxTryInsert(ids, (unsigned char *)*p, CLUSTER_NAMELEN, NULL, NULL)) return false;
+    memcpy(id, *p, CLUSTER_NAMELEN);
+    *p = end + 1;
+    return true;
+}
+
+static bool ccrReadIp(const char **p, char ip[NET_IP_STR_LEN]) {
+    if (!ccrConsume(p, "\"")) return false;
+    const char *end = strchr(*p, '"');
+    struct in6_addr addr;
+    if (!end || end - *p >= NET_IP_STR_LEN) return false;
+    memcpy(ip, *p, end - *p);
+    ip[end - *p] = '\0';
+    *p = end + 1;
+    return inet_pton(AF_INET, ip, &addr) == 1 || inet_pton(AF_INET6, ip, &addr) == 1;
+}
+
+static bool ccrReadMember(const char **p, rax *nodes, int *primaries, clusterMsgCcrPeer *peer) {
+    bool id = false, role = false, ip = false, port = false;
+    if (!ccrConsume(p, "{")) return false;
+    do {
+        if (!id && ccrConsume(p, "\"node-id\":")) {
+            if (!ccrReadId(p, nodes, peer->node_id)) return false;
+            id = true;
+        } else if (!role && ccrConsume(p, "\"role\":")) {
+            if (ccrConsume(p, "\"primary\"")) {
+                peer->role = 1;
+                (*primaries)++;
+            } else if (!ccrConsume(p, "\"replica\"")) {
+                return false;
+            }
+            role = true;
+        } else if (!ip && ccrConsume(p, "\"ip\":")) {
+            if (!ccrReadIp(p, peer->ip)) return false;
+            ip = true;
+        } else if (!port && ccrConsume(p, "\"port\":")) {
+            size_t len = strspn(*p, "0123456789");
+            long long value;
+            if (!string2ll(*p, len, &value) || value < 1 || value > 65535) return false;
+            peer->port = htons(value);
+            *p += len;
+            port = true;
+        } else {
+            return false;
+        }
+    } while (ccrConsume(p, ","));
+    return id && role && ip && port && ccrConsume(p, "}");
+}
+
+static bool ccrReadShard(const char **p, rax *shards, rax *nodes, int role, sds *peers) {
+    bool id = false, members = false;
+    char shard_id[CLUSTER_NAMELEN];
+    size_t start = sdslen(*peers);
+    int primaries = 0;
+    if (!ccrConsume(p, "{")) return false;
+    do {
+        if (!id && ccrConsume(p, "\"shard-id\":")) {
+            if (!ccrReadId(p, shards, shard_id)) return false;
+            id = true;
+        } else if (!members && ccrConsume(p, "\"nodes\":[")) {
+            /* Downstream shards currently retain only the last known primary. */
+            do {
+                clusterMsgCcrPeer peer = {0};
+                if (!ccrReadMember(p, nodes, &primaries, &peer)) return false;
+                *peers = sdscatlen(*peers, &peer, sizeof(peer));
+            } while (role == CCR_DOWNSTREAM && ccrConsume(p, ","));
+            if (!ccrConsume(p, "]") || primaries != 1) return false;
+            members = true;
+        } else {
+            return false;
+        }
+    } while (ccrConsume(p, ","));
+    if (!id || !members || !ccrConsume(p, "}")) return false;
+    for (size_t i = start; i < sdslen(*peers); i += sizeof(clusterMsgCcrPeer)) {
+        memcpy(*peers + i + offsetof(clusterMsgCcrPeer, shard_id), shard_id, CLUSTER_NAMELEN);
+    }
+    return true;
+}
+
+static bool ccrParseTopology(const char *p, int *role, sds *peers) {
+    /* Check identity across the row independently of array position. */
+    rax *shards = raxNew(), *nodes = raxNew();
+    bool valid = false;
+    if (ccrConsume(&p, "{\"upstream\":")) {
+        *role = CCR_DOWNSTREAM;
+        valid = ccrReadShard(&p, shards, nodes, *role, peers) && !strcmp(p, "}");
+    } else if (ccrConsume(&p, "{\"downstreams\":[")) {
+        *role = CCR_UPSTREAM;
+        if (*p != ']') {
+            do {
+                if (!ccrReadShard(&p, shards, nodes, *role, peers)) goto done;
+            } while (ccrConsume(&p, ","));
+        }
+        valid = !strcmp(p, "]}");
+    }
+done:
+    raxFree(shards);
+    raxFree(nodes);
+    return valid;
+}
+
+static bool ccrSafeByte(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+           c == '-' || c == '_' || c == '.';
+}
+
+static int auxCcrSetter(clusterNode *n, void *value, size_t length) {
+    if (n->ccr || !length || length > CCR_MAX_ENCODED_LEN) return C_ERR;
+    const char *encoded = value;
+    sds json = sdsnewlen(SDS_NOINIT, length);
+    size_t len = 0;
+    for (size_t i = 0; i < length; i++) {
+        unsigned char c = encoded[i];
+        if (c == '%') {
+            if (i + 2 >= length || !isxdigit((unsigned char)encoded[i + 1]) ||
+                !isxdigit((unsigned char)encoded[i + 2])) {
+                goto invalid;
+            }
+            char hex[3] = {encoded[i + 1], encoded[i + 2], 0};
+            c = strtol(hex, NULL, 16);
+            if (!c) goto invalid;
+            i += 2;
+        } else if (!ccrSafeByte(c)) {
+            goto invalid;
+        }
+        json[len++] = c;
+    }
+    sdssetlen(json, len);
+    json[len] = '\0';
+    int role;
+    sds peers = sdsempty();
+    bool valid = ccrParseTopology(json, &role, &peers);
+    sdsfree(peers);
+    if (!valid) goto invalid;
+    n->ccr = json;
+    return C_OK;
+invalid:
+    sdsfree(json);
+    return C_ERR;
+}
+
+static sds auxCcrGetter(clusterNode *n, sds s) {
+    static const char hex[] = "0123456789ABCDEF";
+    for (size_t i = 0; i < sdslen(n->ccr); i++) {
+        unsigned char c = n->ccr[i];
+        if (ccrSafeByte(c)) {
+            s = sdscatlen(s, &c, 1);
+        } else {
+            char escape[] = {'%', hex[c >> 4], hex[c & 15]};
+            s = sdscatlen(s, escape, sizeof(escape));
+        }
+    }
+    return s;
+}
+
+static int auxCcrPresent(clusterNode *n) {
+    return n->ccr != NULL;
+}
+
 /* clusterLink send queue blocks */
 typedef struct {
     size_t totlen; /* Total length of this block including the message */
@@ -778,6 +962,11 @@ int clusterLoadConfig(char *filename) {
                     server.cluster->currentEpoch = strtoull(argv[j + 1], NULL, 10);
                 } else if (strcasecmp(argv[j], "lastVoteEpoch") == 0) {
                     server.cluster->lastVoteEpoch = strtoull(argv[j + 1], NULL, 10);
+                } else if (!strcasecmp(argv[j], "ccrGrant")) {
+                    clusterMsgCcrHandoff *grant = &server.cluster->ccr_grant;
+                    if (sdslen(argv[j + 1]) != sizeof(*grant)) goto fmterr;
+                    memcpy(grant, argv[j + 1], sizeof(*grant));
+                    if (verifyClusterNodeId(grant->migration_id, CLUSTER_NAMELEN) != C_OK) goto fmterr;
                 } else {
                     serverLog(LL_NOTICE, "Skipping unknown cluster config variable '%s'", argv[j]);
                 }
@@ -831,9 +1020,7 @@ int clusterLoadConfig(char *filename) {
         }
 
         /* All fields after hostname are auxiliary and they take on
-         * the format of "aux=val" where both aux and val can contain
-         * characters that pass the isValidAuxChar check only. The order
-         * of the aux fields is insignificant. */
+         * the format of "aux=val". The order is insignificant. */
         int aux_tcp_port = 0;
         int aux_tls_port = 0;
         for (int i = 2; i < aux_argc; i++) {
@@ -848,17 +1035,6 @@ int clusterLoadConfig(char *filename) {
                 goto fmterr;
             }
 
-            /* Validate that both aux and value contain valid characters only */
-            for (unsigned j = 0; j < 2; j++) {
-                if (!isValidAuxString(field_argv[j], sdslen(field_argv[j]))) {
-                    /* Invalid aux field format */
-                    sdsfreesplitres(field_argv, field_argc);
-                    sdsfreesplitres(aux_argv, aux_argc);
-                    sdsfreesplitres(argv, argc);
-                    goto fmterr;
-                }
-            }
-
             /* Note that we don't expect lots of aux fields in the foreseeable
              * future so a linear search is completely fine. */
             int field_found = 0;
@@ -870,7 +1046,10 @@ int clusterLoadConfig(char *filename) {
                 field_found = 1;
                 aux_tcp_port |= j == af_tcp_port;
                 aux_tls_port |= j == af_tls_port;
-                if (auxFieldHandlers[j].setter(n, field_argv[1], sdslen(field_argv[1])) != C_OK) {
+                /* Exact lookup validates the name. Only CCR permits percent
+                 * escapes and validates its encoded alphabet in the setter. */
+                if ((j != af_ccr && !isValidAuxString(field_argv[1], sdslen(field_argv[1]))) ||
+                    auxFieldHandlers[j].setter(n, field_argv[1], sdslen(field_argv[1])) != C_OK) {
                     /* Invalid aux field format */
                     sdsfreesplitres(field_argv, field_argc);
                     sdsfreesplitres(aux_argv, aux_argc);
@@ -1119,10 +1298,15 @@ fmterr:
  * save currentEpoch and lastVoteEpoch. */
 static sds clusterGenNodesConfContent(void) {
     sds content = clusterGenNodesDescription(NULL, CLUSTER_NODE_HANDSHAKE, 0);
-    content = sdscatfmt(content, "vars currentEpoch %U lastVoteEpoch %U\n",
+    content = sdscatfmt(content, "vars currentEpoch %U lastVoteEpoch %U",
                         (unsigned long long)server.cluster->currentEpoch,
                         (unsigned long long)server.cluster->lastVoteEpoch);
-    return content;
+    const clusterMsgCcrHandoff *grant = &server.cluster->ccr_grant;
+    if (grant->migration_id[0]) {
+        content = sdscat(content, " ccrGrant ");
+        content = sdscatrepr(content, (const char *)grant, sizeof(*grant));
+    }
+    return sdscat(content, "\n");
 }
 
 /* Cluster node configuration is exactly the same as CLUSTER NODES output.
@@ -1619,6 +1803,8 @@ void clusterInit(void) {
     int saveconf = 0;
 
     server.cluster = zmalloc(sizeof(struct clusterState));
+    server.cluster->ccr_peers = NULL;
+    memset(&server.cluster->ccr_grant, 0, sizeof(server.cluster->ccr_grant));
     server.cluster->myself = NULL;
     server.cluster->currentEpoch = 0;
     server.cluster->state = CLUSTER_FAIL;
@@ -1845,6 +2031,9 @@ void clusterReset(int hard) {
     dictEntry *de;
     int j;
     bool new_shard = false;
+
+    sdsfree(myself->ccr);
+    myself->ccr = NULL;
 
     /* Close slots, reset manual failover state. */
     clusterCloseAllSlots();
@@ -2231,6 +2420,8 @@ clusterNode *createClusterNode(char *nodename, int flags) {
     node->announce_client_ipv4 = sdsempty();
     node->announce_client_ipv6 = sdsempty();
     node->hostname = sdsempty();
+    memset(node->ccr_upstream_id, 0, sizeof(node->ccr_upstream_id));
+    node->ccr = NULL;
     node->human_nodename = sdsempty();
     node->availability_zone = sdsempty();
     node->tcp_port = 0;
@@ -2472,6 +2663,7 @@ void freeClusterNode(clusterNode *n) {
 
     /* Free these members after links are freed, as freeClusterLink may access them. */
     sdsfree(n->hostname);
+    sdsfree(n->ccr);
     sdsfree(n->human_nodename);
     sdsfree(n->availability_zone);
     sdsfree(n->announce_client_ipv4);
@@ -2591,6 +2783,13 @@ void clusterAddNodeToShard(const char *shard_id, clusterNode *node) {
 }
 
 void clusterRemoveNodeFromShard(clusterNode *node) {
+    /* Versions belong to a shard. Replica migration must not carry them across shards. */
+    if (node == myself) {
+        zfree(server.cluster->ccr_peers);
+        server.cluster->ccr_peers = NULL;
+        sdsfree(node->ccr);
+        node->ccr = NULL;
+    }
     sds s = sdsnewlen(node->shard_id, CLUSTER_NAMELEN);
     dictEntry *de = dictFind(server.cluster->shards, s);
     if (de != NULL) {
@@ -3309,6 +3508,7 @@ void clusterSetNodeAsPrimary(clusterNode *n) {
 
     if (n == myself) {
         myself->flags &= ~CLUSTER_NODE_MY_PRIMARY_FAIL;
+        if (isClusterCcrDownstream()) clusterShardPreparePromotion();
         replicationUnsetPrimary();
     }
 
@@ -3766,13 +3966,153 @@ writePortPingExtIfNonzero(uint32_t *totlen_ptr, clusterMsgPingExt **cursor_ptr, 
     return 1;
 }
 
+static size_t ccrPayloadSize(const clusterMsgPingExtCcrShardPeers *snapshot) {
+    return sizeof(*snapshot) + ntohs(snapshot->peer_count) * sizeof(clusterMsgCcrPeer);
+}
+
+/* The 16-bit count bounds the size calculation. Check it before accessing any peer. */
+static bool validCcrSnapshot(const clusterMsgPingExtCcrShardPeers *snapshot, size_t len) {
+    if (len < sizeof(*snapshot) || len != ccrPayloadSize(snapshot)) return false;
+    int count = ntohs(snapshot->peer_count);
+    if (snapshot->role == CCR_DETACHED) return count == 0;
+    if (!count || (snapshot->role != CCR_UPSTREAM && snapshot->role != CCR_DOWNSTREAM)) return false;
+
+    bool upstream = snapshot->role == CCR_UPSTREAM;
+    int primaries = 0;
+    dict *seen = dictCreate(&clusterNodesDictType);
+    bool valid = false;
+    for (int i = 0; i < count; i++) {
+        const clusterMsgCcrPeer *peer = &snapshot->peers[i];
+        struct in6_addr addr;
+        if (verifyClusterNodeId(peer->shard_id, CLUSTER_NAMELEN) != C_OK ||
+            verifyClusterNodeId(peer->node_id, CLUSTER_NAMELEN) != C_OK ||
+            !memchr(peer->ip, 0, sizeof(peer->ip)) ||
+            (inet_pton(AF_INET, peer->ip, &addr) != 1 && inet_pton(AF_INET6, peer->ip, &addr) != 1) ||
+            !peer->port || peer->role > 1) goto done;
+        if (upstream && !peer->role) goto done;
+        if (!upstream && memcmp(peer->shard_id, snapshot->peers[0].shard_id, CLUSTER_NAMELEN)) goto done;
+        primaries += peer->role;
+
+        /* One primary per downstream shard, or distinct members of one upstream shard. */
+        sds id = sdsnewlen(upstream ? peer->shard_id : peer->node_id, CLUSTER_NAMELEN);
+        if (dictAdd(seen, id, NULL) != DICT_OK) {
+            sdsfree(id);
+            goto done;
+        }
+    }
+    valid = upstream || primaries == 1;
+done:
+    dictRelease(seen);
+    return valid;
+}
+
+/* Keep a single owned wire image for relaying, including versioned detaches. */
+static void installCcrSnapshot(const clusterMsgPingExtCcrShardPeers *snapshot, size_t len) {
+    clusterMsgPingExtCcrShardPeers *copy = zmalloc(len);
+    memcpy(copy, snapshot, len);
+    memset(copy->unused, 0, sizeof(copy->unused));
+    for (int i = 0; i < ntohs(copy->peer_count); i++) {
+        clusterMsgCcrPeer *peer = &copy->peers[i];
+        memset(peer->unused, 0, sizeof(peer->unused));
+    }
+    zfree(server.cluster->ccr_peers);
+    server.cluster->ccr_peers = copy;
+    sdsfree(myself->ccr);
+    myself->ccr = NULL;
+    if (copy->role != CCR_DETACHED) {
+        bool downstream = copy->role == CCR_DOWNSTREAM;
+        sds json = sdsnew(downstream ? "{\"upstream\":" : "{\"downstreams\":[");
+        int count = ntohs(copy->peer_count);
+        for (int i = 0; i < count; i++) {
+            clusterMsgCcrPeer *peer = &copy->peers[i];
+            if (!downstream || i == 0)
+                json = sdscatprintf(json, "{\"shard-id\":\"%.*s\",\"nodes\":[", CLUSTER_NAMELEN, peer->shard_id);
+            json = sdscatprintf(json, "{\"node-id\":\"%.*s\",\"role\":\"%s\",\"ip\":\"%s\",\"port\":%u}",
+                                CLUSTER_NAMELEN, peer->node_id, peer->role ? "primary" : "replica", peer->ip,
+                                (unsigned int)ntohs(peer->port));
+            if (!downstream || i == count - 1) json = sdscat(json, "]}");
+            if (i < count - 1) json = sdscat(json, ",");
+        }
+        myself->ccr = sdscat(json, downstream ? "}" : "]}");
+    }
+    clusterDoBeforeSleep(CLUSTER_TODO_SAVE_CONFIG);
+}
+
+/* Only local changes advance the version. Promotion retains the last learned version. */
+int clusterSetCcrShardPeers(clusterMsgPingExtCcrShardPeers *snapshot, size_t len) {
+    if (!nodeIsPrimary(myself) || !validCcrSnapshot(snapshot, len)) return C_ERR;
+    clusterMsgPingExtCcrShardPeers *current = server.cluster->ccr_peers;
+    uint64_t version = current ? ntohu64(current->version) : 0;
+    if (version == UINT64_MAX) return C_ERR;
+    if ((uint64_t)server.mstime > version) version = server.mstime;
+    if (current && current->version && len == ccrPayloadSize(current) && snapshot->role == current->role &&
+        !memcmp(snapshot->peers, current->peers, len - sizeof(*snapshot))) return C_OK;
+    snapshot->version = htonu64(version + 1);
+    installCcrSnapshot(snapshot, len);
+    return C_OK;
+}
+
+const clusterMsgPingExtCcrShardPeers *clusterGetCcrShardPeers(void) {
+    if (!server.cluster->ccr_peers && myself->ccr) {
+        int role;
+        sds peers = sdsempty();
+        if (ccrParseTopology(myself->ccr, &role, &peers) && sdslen(peers)) {
+            size_t len = sizeof(clusterMsgPingExtCcrShardPeers) + sdslen(peers);
+            clusterMsgPingExtCcrShardPeers *snapshot = zcalloc(len);
+            snapshot->role = role;
+            snapshot->peer_count = htons(sdslen(peers) / sizeof(clusterMsgCcrPeer));
+            memcpy(snapshot->peers, peers, sdslen(peers));
+            if (validCcrSnapshot(snapshot, len))
+                server.cluster->ccr_peers = snapshot;
+            else
+                zfree(snapshot);
+        }
+        sdsfree(peers);
+    }
+    return server.cluster->ccr_peers;
+}
+
+bool clusterCcrUpstreamClaimed(const char *id) {
+    dictIterator it;
+    dictInitIterator(&it, server.cluster->nodes);
+    dictEntry *de;
+    bool claimed = false;
+    while ((de = dictNext(&it)) != NULL) {
+        clusterNode *node = dictGetVal(de);
+        if (!areInSameShard(node, myself) && nodeIsPrimary(node) &&
+            !memcmp(node->ccr_upstream_id, id, CLUSTER_NAMELEN)) {
+            claimed = true;
+            break;
+        }
+    }
+    dictResetIterator(&it);
+    return claimed;
+}
+
+static void processCcrSnapshot(clusterNode *sender, clusterMsgPingExt *ext) {
+    size_t len = getPingExtLength(ext) - sizeof(*ext);
+    const clusterMsgPingExtCcrShardPeers *snapshot = (const void *)ext->ext;
+    if (len < sizeof(*snapshot) || !snapshot->version) return;
+    clusterMsgPingExtCcrShardPeers *current = server.cluster->ccr_peers;
+    if (current) {
+        if (ntohu64(snapshot->version) < ntohu64(current->version)) return;
+        if (snapshot->version == current->version &&
+            (sender != myself->replicaof || (len == ccrPayloadSize(current) && !memcmp(current, snapshot, len)))) return;
+    }
+    if (validCcrSnapshot(snapshot, len)) installCcrSnapshot(snapshot, len);
+}
+
+static const clusterMsgPingExtCcrShardPeers *ccrSnapshotForNode(clusterNode *dest) {
+    return dest && !nodeInHandshake(dest) && areInSameShard(dest, myself) ? clusterGetCcrShardPeers() : NULL;
+}
+
 /* 1. If a NULL hdr is provided, compute the extension size;
  * 2. If a non-NULL hdr is provided, write the ping
  *    extensions at the start of the cursor. This function
  *    will update the cursor to point to the end of the
  *    written extension and will return the amount of bytes
  *    written. */
-static uint32_t writePingExtensions(clusterMsg *hdr, int gossipcount) {
+static uint32_t writePingExtensions(clusterMsg *hdr, int gossipcount, clusterNode *dest) {
     uint16_t extensions = 0;
     uint32_t totlen = 0;
     clusterMsgPingExt *cursor = NULL;
@@ -3843,6 +4183,30 @@ static uint32_t writePingExtensions(clusterMsg *hdr, int gossipcount) {
             cursor = getNextPingExt(cursor);
         }
         totlen += getReplicaPriorityExtSize();
+        extensions++;
+    }
+
+    const clusterMsgPingExtCcrShardPeers *snapshot = ccrSnapshotForNode(dest);
+    const clusterMsgPingExtCcrShardPeers *local = clusterGetCcrShardPeers();
+    if (dest && !nodeInHandshake(dest) && nodeIsPrimary(myself) && local && local->role == CCR_DOWNSTREAM) {
+        uint32_t size = getAlignedPingExtSize(CLUSTER_NAMELEN);
+        if (cursor) {
+            cursor->unused = 0;
+            memcpy(preparePingExt(cursor, CLUSTERMSG_EXT_TYPE_CCR_UPSTREAM_ID, size),
+                   local->peers[0].shard_id, CLUSTER_NAMELEN);
+            cursor = getNextPingExt(cursor);
+        }
+        totlen += size;
+        extensions++;
+    }
+    if (snapshot) {
+        size_t len = ccrPayloadSize(snapshot);
+        uint32_t size = getAlignedPingExtSize(len);
+        if (cursor) {
+            cursor->unused = 0;
+            memcpy(preparePingExt(cursor, CLUSTERMSG_EXT_TYPE_CCR_SHARD_PEERS, size), snapshot, len);
+        }
+        totlen += size;
         extensions++;
     }
 
@@ -3918,6 +4282,8 @@ int clusterProcessPingExtensions(clusterMsg *hdr, clusterLink *link) {
     int ext_clientport = 0;
     int ext_clienttlsport = 0;
     char *ext_shardid = NULL;
+    clusterMsgPingExt *ccr = NULL;
+    const char *ccr_upstream_id = NULL;
     unsigned int ext_replica_priority = 0;
     uint16_t extensions = ntohs(hdr->extensions);
     /* Loop through all the extensions and process them */
@@ -3987,6 +4353,10 @@ int clusterProcessPingExtensions(clusterMsg *hdr, clusterLink *link) {
             clusterMsgPingExtAvailabilityZone *availability_zone_ext =
                 (clusterMsgPingExtAvailabilityZone *)&(ext->ext[0].availability_zone);
             ext_availability_zone = getLoadableStringExtension(availability_zone_ext->availability_zone);
+        } else if (type == CLUSTERMSG_EXT_TYPE_CCR_SHARD_PEERS) {
+            ccr = ext;
+        } else if (type == CLUSTERMSG_EXT_TYPE_CCR_UPSTREAM_ID) {
+            ccr_upstream_id = (const char *)ext->ext;
         } else if (type == CLUSTERMSG_EXT_TYPE_REPLICA_PRIORITY) {
             clusterMsgPingExtReplicaPriority *priority_ext = (clusterMsgPingExtReplicaPriority *)&(ext->ext[0].replica_priority);
             ext_replica_priority = ntohl(priority_ext->replica_priority);
@@ -4013,6 +4383,16 @@ int clusterProcessPingExtensions(clusterMsg *hdr, clusterLink *link) {
      * so a node that doesn't advertise the extension (old version, reverted to
      * the default, or simply set to 0) is consistently treated as priority 0. */
     updateReplicaPriority(sender, ext_replica_priority);
+    if (ccr_upstream_id && nodeIsPrimary(sender) && ext_shardid &&
+        verifyClusterNodeId(ccr_upstream_id, CLUSTER_NAMELEN) == C_OK)
+        memcpy(sender->ccr_upstream_id, ccr_upstream_id, CLUSTER_NAMELEN);
+    else
+        memset(sender->ccr_upstream_id, 0, sizeof(sender->ccr_upstream_id));
+    /* Require both known membership and the explicit shard ID from this heartbeat. */
+    if (ccr && ext_shardid && areInSameShard(sender, myself) &&
+        !memcmp(ext_shardid, myself->shard_id, CLUSTER_NAMELEN))
+        processCcrSnapshot(sender, ccr);
+
     /* If the node did not send us a shard-id extension, it means the sender
      * does not support it (old version), node->shard_id is randomly generated.
      * A cluster-wide consensus for the node's shard_id is not necessary.
@@ -4172,7 +4552,9 @@ int clusterIsValidPacket(clusterLink *link) {
 
         /* If there is extension data, which doesn't have a fixed length,
          * loop through them and validate the length of it now. */
+        if (extensions && !(msg->mflags[0] & CLUSTERMSG_FLAG0_EXT_DATA)) return 0;
         if (msg->mflags[0] & CLUSTERMSG_FLAG0_EXT_DATA) {
+            bool seen_shard_id = false, seen_ccr = false, seen_claim = false;
             clusterMsgPingExt *ext = getInitialPingExt(msg, count);
             while (extensions--) {
                 /* Make sure there is at least enough memory for the extension information so
@@ -4185,6 +4567,17 @@ int clusterIsValidPacket(clusterLink *link) {
                     return 0;
                 }
                 uint32_t extlen = getPingExtLength(ext);
+                if (extlen < sizeof(*ext)) return 0;
+                if (ntohs(ext->type) == CLUSTERMSG_EXT_TYPE_SHARDID) {
+                    if (seen_shard_id || extlen != getShardIdPingExtSize()) return 0;
+                    seen_shard_id = true;
+                } else if (ntohs(ext->type) == CLUSTERMSG_EXT_TYPE_CCR_SHARD_PEERS) {
+                    if (seen_ccr) return 0;
+                    seen_ccr = true;
+                } else if (ntohs(ext->type) == CLUSTERMSG_EXT_TYPE_CCR_UPSTREAM_ID) {
+                    if (seen_claim || extlen != getAlignedPingExtSize(CLUSTER_NAMELEN)) return 0;
+                    seen_claim = true;
+                }
                 if (extlen % 8 != 0) {
                     serverLog(LL_WARNING, "Received a %s packet without proper padding (%d bytes)",
                               clusterGetMessageTypeString(type), (int)extlen);
@@ -4203,6 +4596,8 @@ int clusterIsValidPacket(clusterLink *link) {
                 ext = getNextPingExt(ext);
             }
         }
+    } else if (type == CLUSTERMSG_TYPE_CCR_REQUEST || type == CLUSTERMSG_TYPE_CCR_GRANT) {
+        explen = CLUSTERMSG_MIN_LEN + sizeof(clusterMsgCcrHandoff);
     } else if (type == CLUSTERMSG_TYPE_FAIL) {
         explen = sizeof(clusterMsg) - sizeof(union clusterMsgData);
         explen += sizeof(clusterMsgDataFail);
@@ -4988,6 +5383,14 @@ int clusterProcessPacket(clusterLink *link) {
             nack_epoch == server.cluster->failover_auth_epoch) {
             clusterProcessFailoverAuthNack(sender, msg);
         }
+    } else if (type == CLUSTERMSG_TYPE_CCR_REQUEST || type == CLUSTERMSG_TYPE_CCR_GRANT) {
+        if (sender && nodeIsPrimary(sender) && nodeIsPrimary(myself) && isClusterCcrDownstream()) {
+            const clusterMsgCcrHandoff *handoff = &msg->data.ccr_handoff;
+            if (type == CLUSTERMSG_TYPE_CCR_REQUEST)
+                clusterGrantCcrSlots(sender, handoff);
+            else
+                clusterApplyCcrGrant(sender, handoff);
+        }
     } else if (type == CLUSTERMSG_TYPE_MFSTART) {
         /* This message is acceptable only if I'm a primary and the sender
          * is one of my replicas. */
@@ -5596,7 +5999,7 @@ void clusterSendPing(clusterLink *link, int type) {
     /* If the link or the node indicates that it supports extensions, then we
      * pass the extensions. */
     if (linkSupportsExtension(link) || (link->node && nodeSupportsExtensions(link->node))) {
-        estlen += writePingExtensions(NULL, 0);
+        estlen += writePingExtensions(NULL, 0, link->node);
     }
     /* Note: clusterBuildMessageHdr() expects the buffer to be always at least
      * sizeof(clusterMsg) or more. */
@@ -5681,7 +6084,7 @@ void clusterSendPing(clusterLink *link, int type) {
     uint32_t totlen = 0;
 
     if (linkSupportsExtension(link) || (link->node && nodeSupportsExtensions(link->node))) {
-        totlen += writePingExtensions(hdr, gossipcount);
+        totlen += writePingExtensions(hdr, gossipcount, link->node);
     } else {
         serverLog(LL_DEBUG, "Unable to send extensions data, however setting ext data flag to true");
         hdr->mflags[0] |= CLUSTERMSG_FLAG0_EXT_DATA;
@@ -7544,6 +7947,7 @@ void clusterMoveNodeSlots(clusterNode *from_node, clusterNode *to_node, int *slo
 /* Clear the migrating / importing state for all the slots.
  * This is useful at initialization and when turning a primary into replica. */
 void clusterCloseAllSlots(void) {
+    memset(&server.cluster->ccr_grant, 0, sizeof(server.cluster->ccr_grant));
     dictEmpty(server.cluster->migrating_slots_to, NULL);
     dictEmpty(server.cluster->importing_slots_from, NULL);
 }
@@ -7973,8 +8377,9 @@ sds clusterGenNodeDescription(client *c, clusterNode *node, int tls_primary) {
 /* Generate the slot topology for all nodes and store the slot range information
  * in the slot_info_pairs array on the node. This is used to improve the efficiency
  * of clusterGenNodesDescription() because it removes looping of the slot space
- * for generating the slot info for each node individually. */
-void clusterGenNodesSlotsInfo(int filter) {
+ * for generating the slot info for each node individually. If only_node is
+ * non-NULL, generate ranges only for that node. */
+void clusterGenNodesSlotsInfo(int filter, clusterNode *only_node) {
     clusterNode *n = NULL;
     int start = -1;
 
@@ -7999,7 +8404,7 @@ void clusterGenNodesSlotsInfo(int filter) {
         /* Generate slots info when occur different node with start
          * or end of slot. */
         if (i == CLUSTER_SLOTS || n != server.cluster->slots[i]) {
-            if (!(n->flags & filter)) {
+            if (!(n->flags & filter) && (!only_node || n == only_node)) {
                 if (!n->slot_info_pairs) {
                     n->slot_info_pairs = zmalloc(2 * n->numslots * sizeof(uint16_t));
                 }
@@ -8041,7 +8446,7 @@ sds clusterGenNodesDescription(client *c, int filter, int tls_primary) {
     dictEntry *de;
 
     /* Generate all nodes slots info firstly. */
-    clusterGenNodesSlotsInfo(filter);
+    clusterGenNodesSlotsInfo(filter, NULL);
 
     di = dictGetSafeIterator(server.cluster->nodes);
     while ((de = dictNext(di)) != NULL) {
@@ -8141,6 +8546,8 @@ const char *clusterGetMessageTypeString(int type) {
     case CLUSTERMSG_TYPE_FAILOVER_AUTH_NACK: return "auth-nack";
     case CLUSTERMSG_TYPE_UPDATE: return "update";
     case CLUSTERMSG_TYPE_MFSTART: return "mfstart";
+    case CLUSTERMSG_TYPE_CCR_REQUEST: return "ccr-request";
+    case CLUSTERMSG_TYPE_CCR_GRANT: return "ccr-grant";
     case CLUSTERMSG_TYPE_MODULE: return "module";
     }
     return "unknown";
@@ -8270,56 +8677,81 @@ void addNodeDetailsToShardReply(client *c, clusterNode *node) {
     setDeferredMapLen(c, node_replylen, reply_count);
 }
 
-/* Add to the output buffer of the given client,
- * an array of slot (start, end) pair owned by the shard,
- * an array of the primary and set of replica(s) along with information about each node,
- * and shard id.
- */
+/* Shared by SHARDS and MYSHARD so both commands use the same shard map format.
+ * The caller generates slot ranges before calling this function, which releases
+ * the temporary slot data as each node is emitted. The member list is borrowed. */
+static void addShardReply(client *c, list *nodes, const char *shard_id) {
+    serverAssert(listLength(nodes) > 0);
+    addReplyMapLen(c, 3);
+    addReplyBulkCString(c, "slots");
+
+    /* Slot ranges belong to the slot-owning member, which may differ from the
+     * node serving this request when the client connects to a replica. Keep
+     * ranges from failed members until the slot table assigns them elsewhere. */
+    clusterNode *node = NULL;
+    listIter li;
+    listRewind(nodes, &li);
+    for (listNode *ln = listNext(&li); ln != NULL; ln = listNext(&li)) {
+        node = listNodeValue(ln);
+        if (node->slot_info_pairs) {
+            break;
+        }
+    }
+
+    if (node && node->slot_info_pairs != NULL) {
+        /* Each range is an inclusive start/end pair in a flat array. */
+        serverAssert((node->slot_info_pairs_count % 2) == 0);
+        addReplyArrayLen(c, node->slot_info_pairs_count);
+        for (int i = 0; i < node->slot_info_pairs_count; i++) {
+            addReplyLongLong(c, (unsigned long)node->slot_info_pairs[i]);
+        }
+    } else {
+        /* A shard without assigned slots still reports its members and ID. */
+        addReplyArrayLen(c, 0);
+    }
+
+    addReplyBulkCString(c, "nodes");
+    addReplyArrayLen(c, listLength(nodes));
+    listRewind(nodes, &li);
+    /* Include every member regardless of role or health. Clear temporary slot
+     * data for all members, even though only one member supplied the ranges. */
+    for (listNode *ln = listNext(&li); ln != NULL; ln = listNext(&li)) {
+        clusterNode *n = listNodeValue(ln);
+        addNodeDetailsToShardReply(c, n);
+        clusterFreeNodesSlotsInfo(n);
+    }
+    addReplyBulkCString(c, "id");
+    addReplyBulkCBuffer(c, shard_id, CLUSTER_NAMELEN);
+}
+
 void clusterCommandShards(client *c) {
     addReplyArrayLen(c, dictSize(server.cluster->shards));
-    /* This call will add slot_info_pairs to all nodes */
-    clusterGenNodesSlotsInfo(0);
+    clusterGenNodesSlotsInfo(0, NULL);
     dictIterator *di = dictGetSafeIterator(server.cluster->shards);
     for (dictEntry *de = dictNext(di); de != NULL; de = dictNext(di)) {
-        list *nodes = dictGetVal(de);
-        serverAssert(listLength(nodes) > 0);
-        addReplyMapLen(c, 3);
-        addReplyBulkCString(c, "slots");
-
-        /* Find a node which has the slot information served by this shard. */
-        clusterNode *n = NULL;
-        listIter li;
-        listRewind(nodes, &li);
-        for (listNode *ln = listNext(&li); ln != NULL; ln = listNext(&li)) {
-            n = listNodeValue(ln);
-            if (n->slot_info_pairs) {
-                break;
-            }
-        }
-
-        if (n && n->slot_info_pairs != NULL) {
-            serverAssert((n->slot_info_pairs_count % 2) == 0);
-            addReplyArrayLen(c, n->slot_info_pairs_count);
-            for (int i = 0; i < n->slot_info_pairs_count; i++) {
-                addReplyLongLong(c, (unsigned long)n->slot_info_pairs[i]);
-            }
-        } else {
-            /* If no slot info pair is provided, the node owns no slots */
-            addReplyArrayLen(c, 0);
-        }
-
-        addReplyBulkCString(c, "nodes");
-        addReplyArrayLen(c, listLength(nodes));
-        listRewind(nodes, &li);
-        for (listNode *ln = listNext(&li); ln != NULL; ln = listNext(&li)) {
-            clusterNode *n = listNodeValue(ln);
-            addNodeDetailsToShardReply(c, n);
-            clusterFreeNodesSlotsInfo(n);
-        }
-        addReplyBulkCString(c, "id");
-        addReplyBulkCBuffer(c, dictGetKey(de), CLUSTER_NAMELEN);
+        addShardReply(c, dictGetVal(de), dictGetKey(de));
     }
     dictReleaseIterator(di);
+}
+
+void clusterCommandMyShard(client *c) {
+    /* Use shard membership so primaries and replicas describe the same shard. */
+    list *nodes = clusterGetNodesInMyShard(myself);
+    serverAssert(nodes != NULL);
+
+    /* Match SHARDS by choosing the first member with slots, including a failed
+     * primary. A shard with no slots needs no slot-table scan. */
+    listIter li;
+    listRewind(nodes, &li);
+    for (listNode *ln = listNext(&li); ln != NULL; ln = listNext(&li)) {
+        clusterNode *n = listNodeValue(ln);
+        if (n->numslots) {
+            clusterGenNodesSlotsInfo(0, n);
+            break;
+        }
+    }
+    /* MYSHARD returns the shard map directly, without SHARDS' outer array. */
+    addShardReply(c, nodes, myself->shard_id);
 }
 
 sds genClusterInfoString(sds info) {
@@ -8963,6 +9395,17 @@ void clusterCommandSetSlot(client *c) {
 }
 
 int clusterCommandSpecial(client *c) {
+    if (isClusterCcrDownstream() && !mustObeyClient(c)) {
+        const char *subcommand = objectGetVal(c->argv[1]);
+        if (!strcasecmp(subcommand, "addslots") || !strcasecmp(subcommand, "addslotsrange") ||
+            !strcasecmp(subcommand, "delslots") || !strcasecmp(subcommand, "delslotsrange") ||
+            !strcasecmp(subcommand, "flushslots") || !strcasecmp(subcommand, "setslot") ||
+            !strcasecmp(subcommand, "cancelslotmigrations") || !strcasecmp(subcommand, "reset")) {
+            addReplyErrorFormat(c, "CLUSTER %s is not allowed on a downstream CCR node", subcommand);
+            return 1;
+        }
+    }
+
     if (!strcasecmp(objectGetVal(c->argv[1]), "meet") && (c->argc == 4 || c->argc == 5)) {
         /* CLUSTER MEET <ip> <port> [cport] */
         long long port, cport;
@@ -9127,6 +9570,10 @@ int clusterCommandSpecial(client *c) {
             return 1;
         } else if (nodeIsReplica(myself) && myself->replicaof == n) {
             addReplyError(c, "Can't forget my master!");
+            return 1;
+        }
+        if (isClusterCcrDownstream() && nodeIsPrimary(n)) {
+            addReplyError(c, "Only replicas can be forgotten on a downstream CCR node");
             return 1;
         }
         sds client = catClientInfoShortString(sdsempty(), c, server.hide_user_data_from_log);
@@ -9915,4 +10362,56 @@ void clusterHandleAcceptCompletion(connection *conn) {
     if ((conn->flags & CONN_FLAG_CLOSE_SCHEDULED) && !connHasRefs(conn)) {
         connClose(conn);
     }
+}
+
+/* ------------------------------- CCR HANDOFF ------------------------------ */
+
+void clusterSendCcrHandoff(clusterNode *node, int type, const clusterMsgCcrHandoff *handoff) {
+    if (!node->link) return;
+    uint32_t len = CLUSTERMSG_MIN_LEN + sizeof(*handoff);
+    clusterMsgSendBlock *msgblock = createClusterMsgSendBlock(type, len);
+    clusterMsg *msg = getMessageFromSendBlock(msgblock);
+    msg->data.ccr_handoff = *handoff;
+    clusterSendMessage(node->link, msgblock);
+    clusterMsgSendBlockDecrRefCount(msgblock);
+}
+
+static void clusterGrantCcrSlots(clusterNode *target, const clusterMsgCcrHandoff *handoff) {
+    if (ntohu64(handoff->source_epoch) != myself->configEpoch ||
+        verifyClusterNodeId(handoff->migration_id, CLUSTER_NAMELEN) != C_OK) return;
+    const clusterMsgCcrHandoff *previous = &server.cluster->ccr_grant;
+    bool replay = !memcmp(previous->migration_id, handoff->migration_id, CLUSTER_NAMELEN) &&
+                  !memcmp(previous->slots, handoff->slots, sizeof(previous->slots));
+    if (!replay && previous->migration_id[0]) {
+        for (int slot = 0; slot < CLUSTER_SLOTS; slot++) {
+            if ((previous->slots[slot / 8] & (1 << (slot % 8))) && getMigratingSlotDest(slot)) return;
+        }
+    }
+    bool any = false;
+    for (int slot = 0; slot < CLUSTER_SLOTS; slot++) {
+        if (!(handoff->slots[slot / 8] & (1 << (slot % 8)))) continue;
+        any = true;
+        if (getNodeBySlot(slot) != myself) return;
+        if (replay) {
+            if (getMigratingSlotDest(slot) != target) return;
+        } else if (getMigratingSlotDest(slot) || getImportingSlotSource(slot) ||
+                   clusterIsSlotExporting(slot) || clusterIsSlotImporting(slot)) {
+            return;
+        }
+    }
+    if (!any) return;
+    if (!replay) {
+        for (int slot = 0; slot < CLUSTER_SLOTS; slot++) {
+            if (!(handoff->slots[slot / 8] & (1 << (slot % 8)))) continue;
+            setMigratingSlotDest(slot, target);
+            delKeysInSlot(slot, server.lazyfree_lazy_server_del, true, false);
+        }
+        server.cluster->ccr_grant = *handoff;
+        clusterSaveConfigOrDie(1);
+    }
+    clusterSendCcrHandoff(target, CLUSTERMSG_TYPE_CCR_GRANT, handoff);
+}
+
+bool clusterCcrSlotGranted(int slot) {
+    return isClusterCcrDownstream() && getMigratingSlotDest(slot);
 }
